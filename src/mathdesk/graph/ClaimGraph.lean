@@ -1,6 +1,7 @@
 /-
 Reads compiled claims and prints one JSON object. Run as
-  lean --run ClaimGraph.lean settings=Name,Name Module=Headline,Headline ...
+  lean --run ClaimGraph.lean settings=Name,Name shared=Module Module=Headline,Headline ...
+`shared` lists modules that hold several claims. A headline may be a short name if only one theorem ends in it.
 Loads files with `importModules`, which does not run any code from the claims.
 
 For every constant in the listed modules: its dependencies, and a fingerprint of its content that
@@ -166,10 +167,12 @@ def parseList (s : String) : List Name :=
 unsafe def main (args : List String) : IO UInt32 := do
   initSearchPath (← Lean.getBuildDir)
   let mut settings : NameSet := {}
+  let mut shared : NameSet := {}
   let mut claims : Array (Name × List Name) := #[]
   for a in args do
     match a.splitOn "=" with
     | ["settings", v] => for n in parseList v do settings := settings.insert n
+    | ["shared", v] => for n in parseList v do shared := shared.insert n
     | [m, v] => claims := claims.push (m.toName, parseList v)
     | _ => IO.eprintln s!"bad argument: {a}"; return 2
   let env ← importModules (claims.map fun (m, _) => { module := m }) {} (trustLevel := 0)
@@ -203,21 +206,31 @@ unsafe def main (args : List String) : IO UInt32 := do
   IO.eprintln s!"read {decls.size} declarations"
   -- headlines
   let mut hyps : Array Json := #[]
+  let mut asks : Array Json := #[]
   let isSetting (t : Expr) := (t.getAppFn.constName?.map settings.contains).getD false
   for (m, hs) in claims do
-    for h in hs do
-      let some (.thmInfo hi) := env.find? h | IO.eprintln s!"headline is not a theorem: {h}"; return 3
-      if (c.modOf h) != some m then IO.eprintln s!"headline is not in {m}: {h}"; return 3
+    for asked in hs do
+      let full := thms.filterMap fun (t, tm) => if tm == m && asked.isSuffixOf t.name then some t.name else none
+      let h? := if full.contains asked then some asked else if full.size == 1 then full[0]? else none
+      asks := asks.push <| Json.mkObj [("module", toJson (toString m)), ("asked", toJson (toString asked)),
+        ("name", toJson ((h?.map toString).getD ""))]
+      let some h := h? | continue
+      let some (.thmInfo hi) := env.find? h | continue
       let found ← runMeta env <| forallTelescope hi.type fun xs _ => do
         let mut out := #[]
-        for y in ← hypsOf c xs do
+        let hyps ← hypsOf c xs
+        -- What the settings talk about. A hypothesis about anything else describes the theorem's own inputs.
+        let known := hyps.foldl (init := ({} : FVarIdSet)) fun s y =>
+          if isSetting y.type then (collectFVars {} y.type).fvarIds.foldl (·.insert ·) s else s
+        for y in hyps do
           let setting := isSetting y.type
+          let input := (collectFVars {} y.type).fvarIds.any (!known.contains ·)
           let simple ← isSimple c y.type
           let mut by_ : Array Json := #[]
           -- Plain conditions are not searched: they limit the scope, and thousands of theorems end in `≤`.
-          unless setting || y.bundled || simple do
+          unless setting || y.bundled || simple || input do
             for (t, tm) in thms do
-              if tm == m || conclHead t.type != conclHead y.type then continue
+              if (tm == m && !shared.contains m) || t.name == h || conclHead t.type != conclHead y.type then continue
               let r ← withCurrHeartbeats <| withTheReader Core.Context ({ · with maxHeartbeats := 20000000 }) <|
                 tryThm t y.type y.var xs
               if let some left := r then
@@ -226,7 +239,7 @@ unsafe def main (args : List String) : IO UInt32 := do
                   ("module", toJson (toString tm)), ("remaining", toJson left)]
           out := out.push <| Json.mkObj [("headline", toJson (toString h)), ("module", toJson (toString m)),
             ("name", toJson (if y.name.hasMacroScopes then "(unnamed)" else toString y.name)), ("type", toJson (← str y.type)),
-            ("simple", toJson simple), ("setting", toJson setting), ("bundled", toJson y.bundled), ("by", Json.arr by_)]
+            ("simple", toJson simple), ("input", toJson input), ("setting", toJson setting), ("bundled", toJson y.bundled), ("by", Json.arr by_)]
         return out
       hyps := hyps ++ found
       IO.eprintln s!"checked {h}"
@@ -243,5 +256,5 @@ unsafe def main (args : List String) : IO UInt32 := do
       return out
     unless names.isEmpty do
       cond := cond.push <| Json.mkObj [("name", toJson (toString t.name)), ("module", toJson (toString m)), ("assumes", toJson names)]
-  IO.println (Json.mkObj [("decls", Json.arr decls), ("hypotheses", Json.arr hyps), ("conditional_theorems", Json.arr cond)]).compress
+  IO.println (Json.mkObj [("decls", Json.arr decls), ("hypotheses", Json.arr hyps), ("headlines", Json.arr asks), ("conditional_theorems", Json.arr cond)]).compress
   return 0

@@ -20,6 +20,10 @@ FORBIDDEN_SHELL_PATTERNS = [
     (re.compile(r"\bgit\s+merge\s+main\b"), "Agents may not merge directly into main."),
     (re.compile(r"\bmathdesk\s+signoff\b"), "Gate 3 sign-off is human-only; agents cannot run `mathdesk signoff`."),
     (re.compile(r"\bmathdesk\s+council\s+approve\b"), "Strategy approval is human-only; agents cannot run `mathdesk council approve`."),
+    (
+        re.compile(r"\bmathdesk\s+ontology\s+(approve|reject)\b"),
+        "Only a person decides on a lesson; agents may propose one or add evidence.",
+    ),
 ]
 
 HUMAN_SIGNOFF_TRUE_RE = re.compile(r"human_signoff\s*:\s*true\b", re.IGNORECASE)

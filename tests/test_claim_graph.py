@@ -189,11 +189,58 @@ def test_simple_side_conditions_are_told_apart_from_unproved_statements(graph):
     assert _hyp(graph, "D", "bound")["simple"] is False
 
 
-def test_a_missing_headline_is_an_error_not_a_clean_result(compiled):
-    with pytest.raises(ValueError, match="B.nope"):
-        read_lean([ClaimSource("B", "B", ["B.nope"])], lean=LEAN, lean_path=[compiled])
+def test_a_missing_headline_is_named_in_the_report(compiled):
+    src = [ClaimSource("A", "A", ["A.nope"])]
+    graph = build_graph(src, read_lean(src, lean=LEAN, lean_path=[compiled], settings=["Good"]))
+    assert graph["missing"] == [{"claim": "A", "theorem": "A.nope"}]
+    assert "A.nope" in render_report(graph)
 
 
 def test_report_names_the_open_items(graph):
     text = render_report(graph)
     assert "B" in text and "C.rem" in text and "Big" in text
+
+
+SHARED = """
+def Good (n : Nat) : Prop := 0 < n
+namespace One
+def Big : Prop := ∀ n : Nat, n ≤ n * n
+theorem main (B : Big) (n k : Nat) (h : Good n) (own : ∀ i, i < k → i ≤ n) (all : ∀ i, i ≤ n → 0 < n + 1) :
+    n ≤ n * n := B n
+end One
+namespace Two
+theorem big : One.Big := fun n => by
+  cases n with
+  | zero => exact Nat.le_refl 0
+  | succ k => exact Nat.le_mul_of_pos_left (k+1) (Nat.succ_pos k)
+theorem again (n : Nat) (h : Good n) : n ≤ n * n := One.main big n 0 h (fun _ h => absurd h (Nat.not_lt_zero _)) (fun _ _ => Nat.succ_pos n)
+end Two
+"""
+
+
+@pytest.fixture(scope="module")
+def shared(tmp_path_factory):
+    d = tmp_path_factory.mktemp("shared")
+    (d / "All.lean").write_text(SHARED)
+    subprocess.run([LEAN, "-o", "All.olean", "All.lean"], cwd=d, check=True, capture_output=True)
+    # `main` is a short name, and `gone` is not in the file.
+    src = [ClaimSource("C1", "All", ["main", "gone"]), ClaimSource("C2", "All", ["Two.big", "Two.again"])]
+    data = read_lean(src, lean=LEAN, lean_path=[d], settings=["Good"])
+    return build_graph(src, data)
+
+
+def test_claims_sharing_one_file_are_told_apart_by_namespace(shared):
+    assert ("C2", "C1") in _links(shared, "uses")
+    assert ("C2", "C1") in _links(shared, "discharges")
+    assert shared["missing"] == [{"claim": "C1", "theorem": "gone"}]
+
+
+def test_a_statement_about_the_theorems_own_inputs_is_not_a_gap(shared):
+    kinds = {h["name"]: h["gap"] for h in shared["hypotheses"] if h["claim"] == "C1"}
+    # `own` mentions k, which no setting mentions. `all` only mentions n, so it could be proved once and for all.
+    assert kinds == {"B": True, "h": False, "own": False, "all": True}
+
+
+def test_a_plain_condition_is_a_limit_not_a_gap(graph):
+    small = _hyp(graph, "B", "_small")
+    assert small["gap"] is False and small["simple"] is True

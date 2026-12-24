@@ -29,12 +29,22 @@ def read_lean(
     lean_path: Iterable[Path | str] = (),
     settings: Iterable[str] = (),
     timeout: int = 1800,
+    cwd: Path | str | None = None,
 ) -> dict[str, Any]:
     """Run the Lean reader over compiled claims. Loads them without running any of their code."""
-    args = [f"settings={','.join(settings)}", *(f"{c.module}={','.join(c.headlines)}" for c in claims)]
+    modules: dict[str, list[str]] = {}
+    count: dict[str, int] = defaultdict(int)
+    for c in claims:
+        count[c.module] += 1
+        modules.setdefault(c.module, []).extend(h for h in c.headlines if h not in modules.get(c.module, []))
+    args = [
+        f"settings={','.join(settings)}",
+        f"shared={','.join(m for m, n in count.items() if n > 1)}",
+        *(f"{m}={','.join(hs)}" for m, hs in modules.items()),
+    ]
     env = {**os.environ, "LEAN_PATH": os.pathsep.join(str(p) for p in lean_path)}
     res = subprocess.run(
-        [lean, "--run", str(READER), *args], env=env, capture_output=True, text=True, timeout=timeout, check=False
+        [lean, "--run", str(READER), *args], cwd=cwd, env=env, capture_output=True, text=True, timeout=timeout, check=False
     )
     if res.returncode != 0:
         raise ValueError(f"the Lean reader failed: {(res.stderr or res.stdout).strip()[-2000:]}")
@@ -52,6 +62,32 @@ def _reachable(start: Iterable[str], deps: dict[str, list[str]]) -> set[str]:
     return seen
 
 
+def _namespace(name: str) -> str:
+    return name.rpartition(".")[0]
+
+
+def _owners(claims: list[ClaimSource], decls: dict[str, dict[str, Any]]) -> dict[str, str]:
+    """Which claim each declaration belongs to. In a shared file, the claim with the closest namespace."""
+    by_module: dict[str, list[ClaimSource]] = defaultdict(list)
+    for c in claims:
+        by_module[c.module].append(c)
+    out: dict[str, str] = {}
+    for n, d in decls.items():
+        here = by_module[d["module"]]
+        if len(here) == 1:
+            out[n] = here[0].claim_id
+            continue
+        named = [c for c in here if n in c.headlines]
+        best, size = "", 0
+        for c in named or here:
+            for ns in {_namespace(h) for h in c.headlines}:
+                if ns and (n == ns or n.startswith(ns + ".")) and len(ns) > size:
+                    best, size = c.claim_id, len(ns)
+        if best or named:
+            out[n] = best or named[0].claim_id
+    return out
+
+
 def build_graph(
     claims: list[ClaimSource],
     data: dict[str, Any],
@@ -64,15 +100,22 @@ def build_graph(
     `cases` maps a headline to hypotheses someone has confirmed only limit its scope. Any other
     hypothesis that is not a project setting counts as an assumption.
     """
-    claim_of = {c.module: c.claim_id for c in claims}
+    full = {(h["module"], h["asked"]): h["name"] for h in data["headlines"]}
+    missing = [
+        {"claim": c.claim_id, "theorem": h} for c in claims for h in c.headlines if not full.get((c.module, h))
+    ]
+    claims = [
+        ClaimSource(c.claim_id, c.module, [full[c.module, h] for h in c.headlines if full.get((c.module, h))])
+        for c in claims
+    ]
     order = {c.claim_id: i for i, c in enumerate(claims)}
     decls = {d["name"]: d for d in data["decls"]}
     deps = {n: d["deps"] for n, d in decls.items()}
-    owner = {n: claim_of[d["module"]] for n, d in decls.items()}
+    owner = _owners(claims, decls)
 
     by_fp: dict[str, list[str]] = defaultdict(list)
     for n, d in decls.items():
-        if d["theorem"] and not d["auto"]:
+        if d["theorem"] and not d["auto"] and n in owner:
             by_fp[d["fp"]].append(n)
 
     links: list[dict[str, Any]] = []
@@ -80,7 +123,7 @@ def build_graph(
         found: dict[tuple[str, bool], set[str]] = defaultdict(set)
         for n in _reachable(c.headlines, deps):
             d = decls.get(n)
-            if not d or not d["theorem"] or d["auto"]:
+            if not d or not d["theorem"] or d["auto"] or n not in owner:
                 continue
             here = owner[n]
             if here != c.claim_id:
@@ -105,16 +148,23 @@ def build_graph(
             cls = "case"
         else:
             cls = "assumption"
-        by = sorted(h["by"], key=lambda b: (len(b["remaining"]), b["theorem"]))
+        claim = owner.get(h["headline"])
+        if claim is None:
+            continue
+        by = sorted(
+            (b for b in h["by"] if owner.get(b["theorem"], claim) != claim),
+            key=lambda b: (len(b["remaining"]), b["theorem"]),
+        )
         state = ""
         if cls == "assumption":
             state = "open" if not by else "discharged" if not by[0]["remaining"] else "partial"
-        claim = claim_of[h["module"]]
         hyps.append(
             {
                 "claim": claim, "headline": h["headline"], "name": h["name"], "type": h["type"],
                 "class": cls, "simple": h["simple"], "bundled": h["bundled"], "state": state,
-                "by": [{**b, "claim": claim_of[b["module"]]} for b in by],
+                # Something still to prove, as opposed to a limit or a fact about the theorem's own inputs.
+                "gap": cls == "assumption" and not (h["simple"] or h["bundled"] or h["input"]),
+                "by": [{**b, "claim": owner[b["theorem"]]} for b in by],
             }
         )  # fmt: skip
         for b in by if state in ("discharged", "partial") else []:
@@ -122,7 +172,7 @@ def build_graph(
                 continue
             links.append(
                 {"kind": "discharges" if state == "discharged" else "partly_discharges",
-                 "source": claim_of[b["module"]], "target": claim, "copied": False,
+                 "source": owner[b["theorem"]], "target": claim, "copied": False,
                  "decls": [b["theorem"]], "hypothesis": h["name"]}
             )  # fmt: skip
 
@@ -134,15 +184,16 @@ def build_graph(
     listed = {n for c in claims for n in c.headlines}
     unlisted: dict[str, list[str]] = defaultdict(list)
     # Only end results: a theorem another theorem of the same claim uses is just a step.
-    steps = {x for n, ds in deps.items() if decls[n]["theorem"] for x in ds if owner.get(x) == owner[n]}
+    steps = {x for n, ds in deps.items() if decls[n]["theorem"] for x in ds if owner.get(x) == owner.get(n)}
     for t in data["conditional_theorems"]:
-        if t["name"] not in listed and t["name"] not in steps:
-            unlisted[claim_of[t["module"]]].append(t["name"])
+        if t["name"] in owner and t["name"] not in listed and t["name"] not in steps:
+            unlisted[owner[t["name"]]].append(t["name"])
 
     uses = [(x["source"], x["target"]) for x in links if x["kind"] == "uses"]
     said = {(s, t) for s, ts in (declared or {}).items() for t in ts}
     known = set(order)
     return {
+        "missing": missing,
         "links": links,
         "hypotheses": hyps,
         "conditional": dict(conditional),
@@ -160,7 +211,10 @@ def _short(text: str, limit: int = 160) -> str:
 
 def render_report(graph: dict[str, Any]) -> str:
     """Plain Markdown summary of what the graph found."""
-    out = ["# Claim graph", "", "## Conditional claims", ""]
+    out = ["# Claim graph", ""]
+    if graph["missing"]:
+        out += ["## Theorems not found", "", *(f"- {m['claim']}: `{m['theorem']}`" for m in graph["missing"]), ""]
+    out += ["## Conditional claims", ""]
     if not graph["conditional"]:
         out.append("None.")
     simple = [h for hs in graph["conditional"].values() for h in hs if h["simple"] and not h["bundled"]]
