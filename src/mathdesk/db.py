@@ -1204,9 +1204,11 @@ class DeskDB:
         summary: str,
         axioms: list[str] | None = None,
         decl_hash: str = "",
-        gate1_passed: bool = True,
+        gate1_passed: bool | None = True,
         auto_queue_review: bool = True,
+        gate: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
+        """Record a submission. `gate1_passed=None` means no gate applied: review it, but do not mark gate1_pass."""
         now = iso()
         with self.transaction() as conn:
             lease = conn.execute("SELECT * FROM leases WHERE id = ?", (lease_id,)).fetchone()
@@ -1239,21 +1241,22 @@ class DeskDB:
                     lease["agent_harness"],
                     lease["session_id"],
                     commit_sha,
-                    json.dumps({"summary": summary, "gate1_passed": gate1_passed}),
+                    json.dumps({"summary": summary, "gate1_passed": gate1_passed, "gate": gate}),
                     now,
                 ),
             )
             review_task_id: str | None = None
-            if claim_id and gate1_passed:
-                conn.execute(
-                    """
-                    UPDATE claims SET status = 'gate1_pass', commit_sha = ?,
-                        axioms_json = ?, decl_hash = CASE WHEN ? != '' THEN ? ELSE decl_hash END,
-                        updated_at = ?
-                    WHERE id = ?
-                    """,
-                    (commit_sha, json.dumps(axioms or []), decl_hash, decl_hash, now, claim_id),
-                )
+            if claim_id and gate1_passed is not False:
+                if gate1_passed:
+                    conn.execute(
+                        """
+                        UPDATE claims SET status = 'gate1_pass', commit_sha = ?,
+                            axioms_json = ?, decl_hash = CASE WHEN ? != '' THEN ? ELSE decl_hash END,
+                            updated_at = ?
+                        WHERE id = ?
+                        """,
+                        (commit_sha, json.dumps(axioms or []), decl_hash, decl_hash, now, claim_id),
+                    )
                 if auto_queue_review and lease["role"] in (Role.AUTHOR, Role.POLICY_AUTHOR):
                     review_task_id = f"T-{uuid.uuid4().hex[:8]}"
                     conn.execute(
@@ -1282,6 +1285,22 @@ class DeskDB:
                 "claim_id": claim_id,
                 "review_task_id": review_task_id,
             }
+
+    def latest_author_submission(self, claim_id: str) -> dict[str, Any] | None:
+        """Details of the newest author submission on a claim, or None if no author has submitted."""
+        conn = self._connect()
+        try:
+            row = conn.execute(
+                """
+                SELECT details_json FROM provenance
+                WHERE claim_id = ? AND action = 'author_submit' AND role = 'author'
+                ORDER BY id DESC LIMIT 1
+                """,
+                (claim_id,),
+            ).fetchone()
+            return json.loads(row["details_json"] or "{}") if row else None
+        finally:
+            conn.close()
 
     def submit_blind_reconstruction(self, lease_id: str, reconstruction: str) -> dict[str, Any]:
         """Phase 1 of Gate 2: record blind reconstruction before revealing vault intent."""
@@ -1318,6 +1337,7 @@ class DeskDB:
         verdict: str,
         findings: list[dict[str, str]] | None = None,
         reproduced_commands: str = "",
+        gate: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         """Phase 2 of Gate 2: requires blind reconstruction first; records verdict & advances gate."""
         now = iso()
@@ -1382,7 +1402,7 @@ class DeskDB:
                     lease["agent_harness"],
                     lease["session_id"],
                     task["target_commit"],
-                    json.dumps({"verdict": str(verdict), "findings_count": len(findings)}),
+                    json.dumps({"verdict": str(verdict), "findings_count": len(findings), "gate": gate}),
                     now,
                 ),
             )

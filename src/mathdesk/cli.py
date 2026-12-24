@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import subprocess
 import sys
 from pathlib import Path
 from typing import Optional
@@ -26,8 +27,9 @@ from mathdesk.bridges.lefttosolve import (
 )
 from mathdesk.config import load_config
 from mathdesk.db import AtomicityError, DeskDB, IndependenceError
+from mathdesk.gate import GateRefused, gated_author_submit, gated_review_verdict
 from mathdesk.git_ops import current_branch, head_sha, staged_files
-from mathdesk.hooks.guard import check_commit_atomicity, check_obsidian_updated, check_tool_use
+from mathdesk.hooks.guard import _is_policy_path, check_commit_atomicity, check_obsidian_updated, check_tool_use
 from mathdesk.hooks.tracer import append_trace_event
 from mathdesk.init_wizard import initialize_project
 from mathdesk.lean import check_environment, compute_decl_hash, run_gate1_check, run_repo_gate1
@@ -288,6 +290,37 @@ def cmd_claim_set_track(
     console.print(f"[green]Updated {claim_id}[/green] → track='{track}'" + (f", polarity='{polarity}'" if polarity else ""))
 
 
+@claim_app.command("set-lean")
+def cmd_claim_set_lean(
+    claim_id: str = typer.Argument(...),
+    lean_file: str = typer.Argument(..., help="Lean file, relative to the repo."),
+    decls: str = typer.Option("", "--decls", help="Comma-separated Lean declaration names."),
+    repo: Optional[Path] = typer.Option(None, "--repo"),
+) -> None:
+    """Record which Lean file and declarations a claim refers to. Not allowed once the claim is reviewed."""
+    cfg, db = _ctx(repo)
+    claim = db.get_claim(claim_id)
+    if not claim:
+        err_console.print(f"[red]Unknown claim:[/red] {claim_id}")
+        raise typer.Exit(code=1)
+    if claim["status"] in (ClaimStatus.GATE1_PASS, ClaimStatus.GATE2_PASS, ClaimStatus.SIGNED_OFF):
+        err_console.print(f"[red]Not changed:[/red] {claim_id} is already {claim['status']}.")
+        raise typer.Exit(code=1)
+    if not lean_file.endswith(".lean") or not (cfg.repo_path / lean_file).is_file():
+        err_console.print(f"[red]Not a Lean file in the repo:[/red] {lean_file}")
+        raise typer.Exit(code=1)
+    decl_list = [d.strip() for d in decls.split(",") if d.strip()]
+    decl_hash, _ = compute_decl_hash(cfg.repo_path / lean_file, decl_list)
+    with db.transaction() as conn:
+        conn.execute(
+            "UPDATE claims SET lean_file = ?, lean_decls_json = ?, decl_hash = ? WHERE id = ?",
+            (lean_file, json.dumps(decl_list), decl_hash, claim_id),
+        )
+    sync_claim_note_from_db(cfg, db, claim_id)
+    sync_all_views(cfg, db)
+    console.print(f"[green]Updated {claim_id}[/green] → {lean_file}")
+
+
 @task_app.command("add")
 def cmd_task_add(
     role: Role = typer.Argument(...),
@@ -494,11 +527,11 @@ def cmd_submit(
     lease_id: str = typer.Argument(...),
     summary: str = typer.Option(..., "--summary"),
     commit: str = typer.Option("", "--commit"),
-    axioms: str = typer.Option("propext,Classical.choice,Quot.sound", "--axioms"),
+    axioms: str = typer.Option("", "--axioms", help="Axioms you expect. Only compared with the gate's, which are recorded."),
     skip_obsidian_check: bool = typer.Option(False, "--skip-obsidian-check"),
     repo: Optional[Path] = typer.Option(None, "--repo"),
 ) -> None:
-    """Submit completed author work (enforces Obsidian update & queues cross-model Gate 2 review)."""
+    """Submit completed work: runs Gate 1 on an author's Lean claim, then queues Gate 2 review."""
     cfg, db = _ctx(repo)
     if not skip_obsidian_check:
         ok, reason = check_obsidian_updated(cfg, db, lease_id)
@@ -507,7 +540,15 @@ def cmd_submit(
             raise typer.Exit(code=2)
     sha = commit or head_sha(cfg.repo_path) or "HEAD"
     ax_list = [a.strip() for a in axioms.split(",") if a.strip()]
-    res = db.submit_author_outcome(lease_id=lease_id, commit_sha=sha, summary=summary, axioms=ax_list)
+    try:
+        res = gated_author_submit(
+            cfg, db, lease_id=lease_id, commit_sha=sha, summary=summary, claimed_axioms=ax_list
+        )
+    except GateRefused as exc:
+        err_console.print(f"Refused: {exc}", style="red", markup=False)
+        raise typer.Exit(code=1)
+    if res.get("warning"):
+        err_console.print(res["warning"], style="yellow", markup=False)
     if res["claim_id"]:
         sync_claim_note_from_db(cfg, db, res["claim_id"])
     sync_all_views(cfg, db)
@@ -544,12 +585,18 @@ def cmd_submit_verdict(
         sev, _, msg = f.partition(":")
         parsed_findings.append({"severity": sev.strip() if msg else "nit", "message": (msg or sev).strip()})
     lease = db.get_lease(lease_id)
-    res = db.submit_review_verdict(
-        lease_id=lease_id,
-        verdict=verdict.value,
-        findings=parsed_findings,
-        reproduced_commands=reproduced,
-    )
+    try:
+        res = gated_review_verdict(
+            cfg,
+            db,
+            lease_id=lease_id,
+            verdict=verdict.value,
+            findings=parsed_findings,
+            reproduced_commands=reproduced,
+        )
+    except GateRefused as exc:
+        err_console.print(f"Refused: {exc}", style="red", markup=False)
+        raise typer.Exit(code=1)
     note_path = write_review_note(cfg, res)
     if res["claim_id"]:
         sync_claim_note_from_db(cfg, db, res["claim_id"])
@@ -921,23 +968,35 @@ def cmd_hook_pre_commit(repo: Optional[Path] = typer.Option(None, "--repo")) -> 
         err_console.print(f"[red]MathDesk pre-commit blocked:[/red] {reason}")
         raise typer.Exit(code=1)
 
-    staged_lean = [f for f in files if f.endswith(".lean") and not f.startswith("ci/") and (work_dir / f).is_file()]
-    if not staged_lean:
-        return
-
     pinned = "ci/statement.txt"
     lean_project = None
+    gate_paths = ["ci/"]
     try:
         cfg, _ = _ctx(repo)
         pinned = cfg.pinned_statement_file
+        gate_paths = cfg.gate_paths
         if getattr(cfg, "lts_lean_project", ""):
             lean_project = Path(cfg.lts_lean_project).expanduser()
     except FileNotFoundError:
         pass
 
+    # A change to the gate itself must still reject everything its negative controls say it should.
+    test_py = work_dir / "ci" / "test.py"
+    if test_py.is_file() and any(_is_policy_path(f) or f.startswith(tuple(gate_paths)) for f in files):
+        tests = subprocess.run([sys.executable, str(test_py)], cwd=work_dir, capture_output=True, text=True, check=False)
+        if tests.returncode != 0:
+            err_console.print("MathDesk pre-commit: ci/test.py failed", style="red")
+            err_console.print((tests.stdout + tests.stderr)[-2000:], markup=False)
+            raise typer.Exit(code=1)
+
+    # Staged files that are missing from disk still count: the commit would contain them.
+    staged_lean = [f for f in files if f.endswith(".lean") and not f.startswith("ci/")]
+    if not staged_lean:
+        return
+
     # Enforce Gate 1 CI on every commit touching .lean proof files (works locally even without a remote)
     if (work_dir / "ci" / "check.py").is_file():
-        res = run_repo_gate1(work_dir, staged_lean, pinned)
+        res = run_repo_gate1(work_dir, staged_lean, pinned, staged=True)
         if res.get("verdict") != "accepted":
             err_console.print(
                 f"[red]MathDesk pre-commit CI failed:[/red] {res.get('reason') or res}"
