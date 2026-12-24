@@ -21,7 +21,7 @@ FORBIDDEN_SHELL_PATTERNS = [
     (re.compile(r"\bmathdesk\s+signoff\b"), "Gate 3 sign-off is human-only; agents cannot run `mathdesk signoff`."),
     (re.compile(r"\bmathdesk\s+council\s+approve\b"), "Strategy approval is human-only; agents cannot run `mathdesk council approve`."),
     (
-        re.compile(r"\bmathdesk\s+ontology\s+(approve|reject)\b"),
+        re.compile(r"\bmathdesk\s+ontology\s+(approve|reject)\b|/api/ontology/lessons/"),
         "Only a person decides on a lesson; agents may propose one or add evidence.",
     ),
 ]

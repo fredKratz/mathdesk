@@ -6,7 +6,7 @@ from typing import Any
 
 from mathdesk.config import ProjectConfig
 from mathdesk.db import DeskDB
-from mathdesk.ontology.lessons import LessonStore
+from mathdesk.ontology.lessons import PROBLEMS_NEEDED, LessonStore
 from mathdesk.ontology.local import build_local, neighbours
 
 MAX_LESSONS = 5
@@ -149,3 +149,15 @@ def overview(cfg: ProjectConfig, db: DeskDB) -> dict[str, Any]:
     for i, n in local["claims"].items():
         n["near"] = neighbours(local, i)
     return {"local": local, "lessons": LessonStore().list()}
+
+
+def summary(cfg: ProjectConfig, db: DeskDB) -> dict[str, Any]:
+    """The few numbers the dashboard shows on every tab."""
+    local = build_local(cfg, db)
+    return {
+        "scanned": bool(local["scanned_at"]),
+        "open_gaps": sum(g["state"] != "closed" for n in local["claims"].values() for g in n["gaps"]),
+        "lessons_waiting": sum(
+            x["status"] == "proposed" and len(x["problems"]) >= PROBLEMS_NEEDED for x in LessonStore().list()
+        ),
+    }

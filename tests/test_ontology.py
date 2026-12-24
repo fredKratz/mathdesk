@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 import json
+import re
 import sys
 from pathlib import Path
 
 import pytest
+from fastapi.testclient import TestClient
 from typer.testing import CliRunner
 
 from mathdesk.cli import app
@@ -17,6 +19,7 @@ from mathdesk.init_wizard import initialize_project
 from mathdesk.ontology import LessonError, LessonStore, agent_slice, build_local, label_hypothesis, scan, search
 from mathdesk.ontology.notation import readable
 from mathdesk.vault import create_claim_note
+from mathdesk.web.server import DASHBOARD_HTML, create_app
 
 sys.path.insert(0, str(Path(__file__).parent))
 from test_claim_graph import LEAN, SHARED  # noqa: E402
@@ -269,8 +272,9 @@ def test_logging_a_dead_end_offers_lessons_from_other_problems_by_name_only(desk
 
 
 def test_agents_cannot_decide_on_lessons(desk):
-    for word in ("approve", "reject"):
-        ok, why = check_tool_use(*desk, tool_name="Bash", tool_input={"command": f"mathdesk ontology {word} G1 --by x"})
+    web = "curl -X POST localhost:8765/api/ontology/lessons/G1/approve"
+    for command in ("mathdesk ontology approve G1 --by x", "mathdesk ontology reject G1 --by x", web):
+        ok, why = check_tool_use(*desk, tool_name="Bash", tool_input={"command": command})
         assert not ok and "Only a person" in why
 
 
@@ -295,3 +299,36 @@ def test_search_needs_every_word_and_covers_all_three_kinds(desk):
 )
 def test_statements_are_readable(raw, nice):
     assert readable(raw) == nice
+
+
+# --- dashboard ---
+
+
+def test_the_dashboard_shows_both_levels_and_decides_on_lessons(desk, other):
+    cfg, db = desk
+    _saved_scan(cfg, [_hyp("htj", "Bound c x")])
+    lesson = _propose(cfg, db, [_fail(db, "C1")])["id"]
+    client = TestClient(create_app(cfg))
+    got = client.get("/api/ontology").json()
+    assert got["local"]["claims"]["C1"]["reads"] == "conditional" and got["lessons"][0]["id"] == lesson
+    assert client.get("/api/state").json()["ontology"] == {"scanned": True, "open_gaps": 1, "lessons_waiting": 0}
+    assert client.get("/api/hub").json()["lessons"][0]["id"] == lesson
+    assert client.get("/api/ontology/slice/C1").json()["claim"]["still_assumes"][0]["name"] == "htj"
+    assert client.get("/api/ontology/slice/nope").status_code == 404
+
+    url = f"/api/ontology/lessons/{lesson}"
+    refused = client.post(f"{url}/approve")
+    assert refused.status_code == 400 and "2 problems" in refused.json()["detail"]
+    LessonStore().support(other[1], "two", lesson, failure_ids=[_fail(other[1], "C2")], by="b")
+    assert client.post(f"{url}/approve").json()["status"] == "approved"
+    client.get("/api/ontology/slice/C1")
+    assert LessonStore().get(lesson)["shown"] == 0  # looking at the page is not an agent being shown it
+    assert client.post(f"{url}/delete").status_code == 422
+
+
+def test_every_element_the_page_writes_to_exists():
+    ids = set(re.findall(r'id="([\w-]+)"', DASHBOARD_HTML))
+    used = set(re.findall(r"getElementById\('([\w-]+)'\)", DASHBOARD_HTML))
+    assert used - ids == set()
+    called = set(re.findall(r'on(?:click|change)="(?:event\.stopPropagation\(\); )?(\w+)\(', DASHBOARD_HTML))
+    assert called - set(re.findall(r"function (\w+)\(", DASHBOARD_HTML)) == set()

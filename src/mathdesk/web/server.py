@@ -6,7 +6,7 @@ import asyncio
 import json
 import subprocess
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 from urllib.parse import quote
 
 from fastapi import FastAPI, HTTPException
@@ -55,6 +55,7 @@ from mathdesk.learning.router import (
     detect_meandering_alerts,
     detect_takeover_suggestions,
 )
+from mathdesk.ontology import LessonError, LessonStore, agent_slice, overview, summary
 from mathdesk.learning.skillopt import (
     ensure_best_skill,
     list_skill_versions,
@@ -301,6 +302,20 @@ DASHBOARD_HTML = """<!doctype html>
     color: #e2dfd7; overflow: auto; max-height: 360px; white-space: pre-wrap; margin: 0;
   }
 
+  /* Ontology */
+  .onto { align-items: start; }
+  .onto-side { position: sticky; top: 12px; }
+  .onto details { margin-bottom: 8px; }
+  .onto summary { cursor: pointer; font-size: 12.5px; color: var(--ink-dim); padding: 4px 0; }
+  .onto-row { display: flex; align-items: center; gap: 8px; width: 100%; text-align: left; padding: 7px 10px; margin: 2px 0; background: transparent; color: var(--ink); border: 1px solid transparent; border-radius: 8px; font: inherit; font-size: 13px; line-height: 1.4; cursor: pointer; }
+  .onto-row:hover, .onto-row:focus-visible { background: var(--surface-3); outline: none; border-color: var(--hairline-strong); }
+  .onto-row[aria-pressed="true"] { background: var(--cobalt-bg); border-color: var(--cobalt); }
+  .onto-row.near { border-color: var(--hairline-strong); background: var(--surface-2); }
+  .onto-row .name { flex: 1; min-width: 0; }
+  .onto-kids { border-left: 1px solid var(--hairline-strong); margin-left: 6px; padding-left: 8px; }
+  .onto-label { font-size: 12px; color: var(--ink-muted); margin: 14px 0 4px; }
+  .onto-list { margin: 0; padding-left: 18px; font-size: 13px; line-height: 1.55; overflow-wrap: anywhere; }
+
   /* Eval Scorecard Grid */
   .eval-grid { display: grid; grid-template-columns: minmax(0, 1.1fr) minmax(0, 1fr) minmax(0, 1fr); gap: 18px; }
   table.scorecard { width: 100%; border-collapse: collapse; font-size: 12px; }
@@ -387,14 +402,10 @@ DASHBOARD_HTML = """<!doctype html>
     <nav class="crumb-bar" id="scope-breadcrumb" aria-label="Scope Hierarchy"></nav>
   </div>
   <div class="topbar-right">
-    <button class="btn btn-sm" id="btn-zoom-hub" onclick="openGlobalHub()" data-tip="Zoom out to the L0 Global Hub to switch projects (Research / LeftToSolve) and inspect cross-project distilled Harness² rules.">↑ Global Hub (L0)</button>
+    <button class="btn btn-sm" id="btn-zoom-hub" onclick="openGlobalHub()" data-tip="Zoom out to the L0 Global Hub to switch projects (Research / LeftToSolve) and see the lessons they share.">↑ Global Hub (L0)</button>
     <span class="pill" id="mode-pill">mode: research</span>
-    <span class="pill" id="harness">harness v0.1.0</span>
     <span class="pill"><span class="live-dot"></span> live SSE</span>
     <button class="btn btn-sm" id="btn-lts-pull" style="display:none" onclick="pullLtsProblem()" data-tip="Pull the next open problem lease from lefttosolve.com, import upstream failures, and queue translation + Lean proof tasks.">+ Pull LTS</button>
-    <button class="btn btn-sm" onclick="distillHierarchy()" data-tip="Distill Learnings: Decomposes recurring problem-local dead ends upward into Domain Playbooks, global best_skill.md, and new ASSERT regression evals.">Distill Learnings</button>
-    <button class="btn btn-sm" onclick="runEvals()" data-tip="Run Evals: Executes the living ASSERT pytest regression suite to verify all harness guardrails and learned invariants still pass.">Run Evals</button>
-    <button class="btn btn-sm" onclick="scanEvolve()" data-tip="Scan Evolve: Scans the Failure Wiki for recurring dead-end patterns and proposes new reusable skill modules & eval-gated harness patches for your review.">Scan Evolve</button>
     <button class="btn btn-primary btn-sm" onclick="compileProof()" data-tip="Compile Proof: Topologically orders verified Obsidian claims and compiles manuscript/Proof-Draft.md and Proof-Draft.tex.">Compile Proof</button>
   </div>
 </header>
@@ -404,7 +415,7 @@ DASHBOARD_HTML = """<!doctype html>
   <button class="nav-tab" id="nav-roster" onclick="switchView('roster')">Roster & Queue <span class="tab-badge" id="tb-roster">0</span></button>
   <button class="nav-tab" id="nav-council" onclick="switchView('council')">Research Council <span class="tab-badge" id="tb-council">0</span></button>
   <button class="nav-tab" id="nav-agents" onclick="switchView('agents')">Learned Roles & Intents <span class="tab-badge" id="tb-takeovers">0</span></button>
-  <button class="nav-tab" id="nav-evals" onclick="switchView('evals')">Harness² & Evals <span class="tab-badge" id="tb-evals">—</span></button>
+  <button class="nav-tab" id="nav-ontology" onclick="switchView('ontology')">Ontology <span class="tab-badge" id="tb-ontology">—</span></button>
   <button class="nav-tab" id="nav-trace" onclick="switchView('trace')">Trace & Analytics <span class="tab-badge" id="tb-trace">0</span></button>
 </nav>
 
@@ -431,15 +442,12 @@ DASHBOARD_HTML = """<!doctype html>
     <section class="panel">
       <div class="panel-head">
         <div class="row">
-          <h2 class="panel-title">L0 · Global Persistent Improvement Harness (Cross-Project)</h2>
-          <span class="pill" id="hub-h2-pill">8 components</span>
+          <h2 class="panel-title">Global Lessons (Shared By Every Problem)</h2>
+          <span class="pill" id="hub-lessons-pill">0 lessons</span>
         </div>
-        <span class="muted mono">~/.mathdesk/harness2/</span>
+        <span class="muted mono">~/.mathdesk/ontology.db</span>
       </div>
-      <div class="panel-body">
-        <div class="muted" style="margin-bottom:10px">Universal distilled behaviors, guardrails, skills, and helper scripts inherited across all Research and LeftToSolve projects. Click any component to inspect.</div>
-        <div class="h2-grid" id="hub-h2-grid"></div>
-      </div>
+      <div class="panel-body" id="hub-lessons"></div>
     </section>
 
     <section class="panel">
@@ -448,28 +456,6 @@ DASHBOARD_HTML = """<!doctype html>
         <span class="muted mono">~/.mathdesk/domains/</span>
       </div>
       <div class="panel-body" id="hub-domains-list"></div>
-    </section>
-  </div>
-
-  <!-- VIEW L2: TASK / CLAIM HARNESS² -->
-  <div class="view-section" id="view-task-h2">
-    <section class="panel">
-      <div class="panel-head">
-        <div class="row">
-          <h2 class="panel-title" id="task-h2-title">L2 · Task Harness²</h2>
-          <span class="pill" id="task-h2-pill">claim</span>
-        </div>
-        <div class="row">
-          <button class="btn btn-sm btn-emerald" onclick="reflectCurrentTaskH2()">Reflect Task → Project (L2 → L1)</button>
-          <button class="btn btn-sm" onclick="closeTaskH2()">↑ Back to Proof & DAG</button>
-        </div>
-      </div>
-      <div class="panel-body">
-        <div class="muted" style="margin-bottom:10px">Amber-bordered cards contain task-local edits probed on this claim. Click any card to inspect all 3 layers (<code>L0 Global → L1 Project → L2 Task</code>).</div>
-        <div class="h2-grid" id="task-h2-grid" style="margin-bottom:14px"></div>
-        <div class="muted mono" style="margin-bottom:8px;text-transform:uppercase;font-size:10px;letter-spacing:.1em">Task-Level Propose → Probe → Compose Recursion Log</div>
-        <div id="task-h2-steps"></div>
-      </div>
     </section>
   </div>
 
@@ -658,70 +644,30 @@ DASHBOARD_HTML = """<!doctype html>
     </section>
   </div>
 
-  <!-- VIEW 4: HARNESS² & EVALS -->
-  <div class="view-section" id="view-evals">
-    <section class="panel">
-      <div class="panel-head">
-        <div class="row">
-          <h2 class="panel-title">Harness² · Persistent 8-Component Improvement Harness</h2>
-          <span class="pill" id="h2-summary-pill">8 components · 0 steps</span>
+  <!-- VIEW 4: ONTOLOGY -->
+  <div class="view-section" id="view-ontology">
+    <section class="two-col onto">
+      <div>
+        <div class="panel">
+          <div class="panel-head"><h2 class="panel-title">Global · Lessons From Every Problem</h2><span class="muted mono" id="onto-global-count"></span></div>
+          <div class="panel-body" id="onto-global"></div>
         </div>
-        <div class="row">
-          <button class="btn btn-sm btn-emerald" onclick="reflectHarness2()" data-tip="Reflect Task → Project: Promotes probed & composed task-local Harness² edits (L2) into this project's persistent .mathdesk/harness2/ (L1), gated by ASSERT evals.">Reflect Task → Project</button>
-          <button class="btn btn-sm" onclick="promoteHarness2Global()" data-tip="Distill Project → Global: Promotes persisted project Harness² edits (L1) up into ~/.mathdesk/harness2/ (L0) so every other project inherits them.">Distill Project → Global (L0)</button>
-        </div>
-      </div>
-      <div class="panel-body">
-        <div class="muted" style="margin-bottom:10px">Two-level recursive harnessing (Google Research): agents adapt task-local copies via <code>Propose → Probe → Compose</code> and promote proven edits into the persistent <code>.mathdesk/harness2/</code> via <code>Reflect</code> (gated by ASSERT evals). Click any component to inspect.</div>
-        <div class="h2-grid" id="h2-components-grid" style="margin-bottom:14px"></div>
-        <div class="muted mono" style="margin-bottom:8px;text-transform:uppercase;font-size:10px;letter-spacing:.1em">Task-Level Propose → Probe → Compose Recursion Log</div>
-        <div id="h2-steps-list"></div>
-      </div>
-    </section>
-
-    <section class="panel">
-      <div class="panel-head">
-        <div class="row">
-          <h2 class="panel-title">Overall Living Evals (ASSERT Regression Suite)</h2>
-          <span class="pill" id="eval-summary-pill">no runs yet</span>
-        </div>
-        <button class="btn btn-sm btn-primary" onclick="runEvals()">Run Eval Suite Now</button>
-      </div>
-      <div class="panel-body">
-        <div class="two-col">
-          <div>
-            <div class="muted mono" style="margin-bottom:8px;text-transform:uppercase;font-size:10px;letter-spacing:.1em">Recent Eval Runs</div>
-            <div id="eval-runs"></div>
+        <div class="panel" style="margin-top:18px">
+          <div class="panel-head">
+            <h2 class="panel-title" id="onto-goal">Local</h2>
+            <label class="muted" style="display:flex;gap:6px;align-items:center"><input type="checkbox" id="onto-all" onchange="renderOntology()"> show every claim</label>
           </div>
-          <div>
-            <div class="muted mono" style="margin-bottom:8px;text-transform:uppercase;font-size:10px;letter-spacing:.1em">Active & Candidate Evals (Click to Inspect)</div>
-            <div id="eval-files"></div>
+          <div class="panel-body">
+            <div class="muted" id="onto-scan" style="margin-bottom:10px"></div>
+            <div id="onto-local"></div>
           </div>
         </div>
       </div>
-    </section>
-
-    <section class="two-col">
-      <div class="panel">
-        <div class="panel-head">
-          <h2 class="panel-title">SkillOpt (best_skill.md) & Role Skills</h2>
-          <button class="btn btn-sm" onclick="reflectSkill()">Reflect Skill</button>
-        </div>
-        <div class="panel-body">
-          <div class="muted" style="margin-bottom:8px">Click any SkillOpt version or learned module patch to inspect its unified diff and full markdown before promoting.</div>
-          <div id="skillopt-panel" style="margin-bottom:14px"></div>
-          <div class="muted mono" style="margin:10px 0 8px;text-transform:uppercase;font-size:10px;letter-spacing:.1em">Learned Skill Modules</div>
-          <div id="patches"></div>
-        </div>
-      </div>
-
-      <div class="panel">
-        <div class="panel-head"><h2 class="panel-title">Failure Wiki & 2-Tier Hierarchical Distillation</h2></div>
-        <div class="panel-body">
-          <div class="muted mono" style="margin-bottom:8px;text-transform:uppercase;font-size:10px;letter-spacing:.1em">Problem → Domain → Global Distilled Behaviors</div>
-          <div id="hierarchy-panel" style="margin-bottom:14px"></div>
-          <div id="patterns" class="row" style="margin-bottom:12px"></div>
-          <div id="failures"></div>
+      <div class="onto-side">
+        <div class="panel"><div class="panel-body" id="onto-detail" aria-live="polite"></div></div>
+        <div class="panel" style="margin-top:18px">
+          <div class="panel-head"><h2 class="panel-title">What An Agent Here Receives</h2></div>
+          <div class="panel-body"><pre class="code-box" id="onto-agent" style="max-height:440px"></pre></div>
         </div>
       </div>
     </section>
@@ -818,7 +764,6 @@ let ltsStatusFilter = 'ALL';
 let activeView = 'proof';
 let scopeLevel = 'project'; // 'hub' | 'project' | 'task'
 let initialScopeApplied = false;
-let activeTaskH2ClaimId = null;
 let activeProjectName = 'Live Research Workbench';
 let taskFilter = 'all';
 let trackFilter = 'ALL';
@@ -876,10 +821,6 @@ function renderBreadcrumb() {
   let html = `<button class="crumb-btn ${scopeLevel === 'hub' ? 'active' : ''}" onclick="openGlobalHub()">L0 · Global Hub</button>`;
   html += `<span class="crumb-sep">/</span>`;
   html += `<button class="crumb-btn ${scopeLevel === 'project' ? 'active' : ''}" onclick="returnToProject()">L1 · ${esc(activeProjectName)}</button>`;
-  if (scopeLevel === 'task' && activeTaskH2ClaimId) {
-    html += `<span class="crumb-sep">/</span>`;
-    html += `<span class="crumb-btn active" style="border-color:rgba(251,191,36,0.55);color:var(--amber)">L2 · ${esc(activeTaskH2ClaimId)}</span>`;
-  }
   el.innerHTML = html;
   const zoomBtn = document.getElementById('btn-zoom-hub');
   if (zoomBtn) zoomBtn.style.display = scopeLevel === 'hub' ? 'none' : 'inline-flex';
@@ -892,11 +833,10 @@ function setScopeLevel(lvl) {
   const isProj = lvl === 'project';
   if (nav) nav.style.display = isProj ? 'flex' : 'none';
   if (kpis) kpis.style.display = isProj ? 'grid' : 'none';
-  ['hub', 'task-h2', 'proof', 'roster', 'council', 'agents', 'evals', 'trace'].forEach(k => {
+  ['hub', 'proof', 'roster', 'council', 'agents', 'ontology', 'trace'].forEach(k => {
     const viewEl = document.getElementById('view-' + k);
     if (!viewEl) return;
     if (lvl === 'hub') viewEl.classList.toggle('active', k === 'hub');
-    else if (lvl === 'task') viewEl.classList.toggle('active', k === 'task-h2');
     else viewEl.classList.toggle('active', k === activeView);
   });
   renderBreadcrumb();
@@ -908,13 +848,15 @@ async function openGlobalHub() {
   if (!res.ok) return;
   const h = await res.json();
   const projs = h.projects || [];
-  const gh = h.global_harness || { components: [] };
+  ontoLessons = h.lessons || [];
   const doms = h.domains || [];
   document.getElementById('hub-proj-count').textContent = `${projs.length} project(s)`;
-  document.getElementById('hub-h2-pill').textContent = `${(gh.components || []).length} global components`;
+  document.getElementById('hub-lessons-pill').textContent = `${ontoLessons.length} lessons`;
+  document.getElementById('hub-lessons').innerHTML = ontoLessons.map(x => `<div class="feed-item">${lessonDetail(x)}</div>`).join('')
+    || '<div class="muted">No lessons yet. Agents propose them from recorded dead ends.</div>';
   document.getElementById('hub-kpis').innerHTML = `
     <div class="kpi"><div><div class="kpi-label">Registered Projects</div><div class="kpi-val">${projs.length}</div></div><div class="kpi-sub">Research & LTS</div></div>
-    <div class="kpi"><div><div class="kpi-label">L0 Global Harness²</div><div class="kpi-val">${(gh.components || []).length}</div></div><div class="kpi-sub">~/.mathdesk/harness2</div></div>
+    <div class="kpi"><div><div class="kpi-label">Global Lessons</div><div class="kpi-val">${ontoLessons.filter(x => x.status === 'approved').length}</div></div><div class="kpi-sub">${ontoLessons.filter(x => x.status === 'proposed').length} proposed</div></div>
     <div class="kpi"><div><div class="kpi-label">Domain Playbooks</div><div class="kpi-val">${doms.length}</div></div><div class="kpi-sub">cross-project</div></div>
     <div class="kpi"><div><div class="kpi-label">Active Workspace</div><div class="kpi-val" style="font-size:20px">${esc(h.active_project_slug || '—')}</div></div><div class="kpi-sub">live SSE</div></div>
   `;
@@ -929,22 +871,12 @@ async function openGlobalHub() {
         <div class="row" style="gap:6px">
           ${p.mode === 'lefttosolve' && p.lts_counts
             ? `<span class="pill" style="color:var(--emerald)">${p.lts_counts.submitted} submitted</span><span class="pill">${p.lts_counts.active + p.lts_counts.escalated} active</span><span class="pill">${p.lts_counts.released} released</span>`
-            : `<span class="pill">${p.claims_verified}/${p.claims_total} verified</span><span class="pill">${p.open_tasks} open tasks</span><span class="pill">evals ${esc(p.latest_eval)}</span>`}
+            : `<span class="pill">${p.claims_verified}/${p.claims_total} verified</span><span class="pill">${p.open_tasks} open tasks</span>`}
         </div>
       </div>
       <button class="btn btn-primary btn-sm" style="width:100%" onclick="selectHubProject('${esc(p.slug)}')">Open Project Workbench (L1) →</button>
     </div>
   `).join('') || '<div class="muted">No projects registered yet. Run <code>mathdesk init</code> to register a project.</div>';
-
-  document.getElementById('hub-h2-grid').innerHTML = (gh.components || []).map(c => `
-    <button class="h2-card" onclick="inspectH2Component('${esc(c.name)}', true)">
-      <div class="between">
-        <strong class="mono" style="font-size:12px;color:var(--ink)">${esc(c.name)}</strong>
-        <span class="muted mono" style="font-size:10px">L0 · ${c.lines}L</span>
-      </div>
-      <div class="muted" style="font-size:11.5px;line-height:1.35">${esc(c.description)}</div>
-    </button>
-  `).join('');
 
   document.getElementById('hub-domains-list').innerHTML = doms.map(d => `
     <div class="feed-item">
@@ -982,70 +914,207 @@ async function selectHubProject(slug) {
 }
 
 function returnToProject() {
-  activeTaskH2ClaimId = null;
   setScopeLevel('project');
   switchView(activeView);
-}
-
-async function openTaskH2(claimId) {
-  activeTaskH2ClaimId = claimId;
-  setScopeLevel('task');
-  const res = await fetch('/api/h2/task/' + encodeURIComponent(claimId));
-  if (!res.ok) return;
-  const d = await res.json();
-  document.getElementById('task-h2-title').textContent = `L2 · Task Harness² (${d.claim_id})`;
-  document.getElementById('task-h2-pill').textContent = d.initialized ? 'task-local active' : 'inheriting L1 project';
-  document.getElementById('task-h2-grid').innerHTML = (d.components || []).map(c => `
-    <button class="h2-card ${c.has_task_override ? 'override' : ''}" onclick="inspectH2Component('${esc(c.name)}', false, '${esc(d.claim_id)}')">
-      <div class="between">
-        <strong class="mono" style="font-size:12px;color:var(--ink)">${esc(c.name)}</strong>
-        <span class="muted mono" style="font-size:10px">${c.has_task_override ? 'L2 override' : 'inherited'} · ${c.lines}L</span>
-      </div>
-      <div class="muted" style="font-size:11.5px;line-height:1.35">${esc(c.description)}</div>
-    </button>
-  `).join('');
-  document.getElementById('task-h2-steps').innerHTML = (d.steps || []).map(st => `
-    <div class="feed-item">
-      <div class="between">
-        <span class="mono" style="font-size:11.5px"><strong>${esc(st.id)}</strong> · <code>${esc(st.component)}</code> · ${esc(st.editor_model)}</span>
-        <span class="badge st-${st.status === 'persisted' || st.status === 'composed' || st.status === 'global' ? 'signed_off' : (st.status === 'probed_discard' ? 'stale' : 'gate1_pass')}">${esc(st.status)}</span>
-      </div>
-      <div class="muted" style="margin-top:4px;font-size:12px">${esc(st.rationale)}</div>
-      ${st.probe_result ? `<div class="muted mono" style="margin-top:3px;font-size:10.5px">probe: ${esc(st.probe_result)}</div>` : ''}
-    </div>
-  `).join('') || '<div class="muted">No task-level Propose → Probe → Compose steps recorded yet on this claim.</div>';
-}
-
-function closeTaskH2() {
-  activeTaskH2ClaimId = null;
-  setScopeLevel('project');
-  switchView('proof');
-}
-
-async function reflectCurrentTaskH2() {
-  if (!activeTaskH2ClaimId) return;
-  const res = await fetch('/api/h2/reflect', {
-    method: 'POST',
-    headers: {'Content-Type': 'application/json'},
-    body: JSON.stringify({claim_id: activeTaskH2ClaimId})
-  });
-  if (res.ok) {
-    const d = await res.json();
-    toast(`Reflected ${d.promoted_count} edit(s) from ${activeTaskH2ClaimId} → L1 Project (evals ${d.eval_summary})`);
-    await openTaskH2(activeTaskH2ClaimId);
-    await refresh();
-  }
 }
 
 function switchView(v) {
   activeView = v;
   if (scopeLevel !== 'project') setScopeLevel('project');
-  ['proof', 'roster', 'council', 'agents', 'evals', 'trace'].forEach(k => {
+  ['proof', 'roster', 'council', 'agents', 'ontology', 'trace'].forEach(k => {
     document.getElementById('view-' + k).classList.toggle('active', k === v);
     document.getElementById('nav-' + k).classList.toggle('active', k === v);
   });
   if (v === 'trace') refreshAnalytics();
+  if (v === 'ontology') refreshOntology();
 }
+
+// --- Ontology tab ---
+let onto = null, ontoLessons = [], ontoSel = null, ontoRaw = '', ontoClosed = new Set();
+const READS = {
+  conditional: ['still assumes', 'gate1_pass'], 'gaps closed': ['gaps closed', 'signed_off'],
+  'no gaps': ['no gaps', 'signed_off'], unread: ['Lean not read', 'open']
+};
+const PASSED = ['gate1_pass', 'gate2_pass', 'signed_off'];
+
+function claimTag(n) {
+  // A claim that has not passed a gate is never shown as finished, whatever its Lean says.
+  if (n.lean === 'unread' || !PASSED.includes(n.status)) return [n.status.replace(/_/g, ' '), n.status];
+  if (n.reads !== 'conditional') return READS[n.reads];
+  const open = n.gaps.filter(g => g.state !== 'closed');
+  return open.every(g => g.state === 'partial') ? ['partly proved', 'in_progress'] : READS.conditional;
+}
+
+function ontoRow(kind, id, name, tag, style, extra = '') {
+  const on = ontoSel && ontoSel.kind === kind && ontoSel.id === id;
+  const near = !on && ontoNear().has(kind + ':' + id);
+  return `<button class="onto-row ${near ? 'near' : ''}" aria-pressed="${on}" data-onto="${kind}" data-id="${esc(id)}">
+    <span class="name">${name}</span>${extra}<span class="badge st-${esc(style)}">${esc(tag)}</span></button>`;
+}
+
+function ontoNear() {
+  const out = new Set();
+  if (!ontoSel || !onto) return out;
+  const slug = onto.local.project;
+  if (ontoSel.kind === 'claim') {
+    (onto.local.claims[ontoSel.id] || {near: []}).near.forEach(i => out.add('claim:' + i));
+    onto.lessons.filter(x => x.evidence.some(e => e.project === slug && e.claim_id === ontoSel.id)).forEach(x => out.add('lesson:' + x.id));
+  } else {
+    const x = onto.lessons.find(y => y.id === ontoSel.id);
+    if (x) x.evidence.filter(e => e.project === slug).forEach(e => out.add('claim:' + e.claim_id));
+  }
+  return out;
+}
+
+async function refreshOntology() {
+  const res = await fetch('/api/ontology');
+  if (!res.ok) { document.getElementById('onto-detail').innerHTML = '<div class="muted">Could not load the ontology.</div>'; return; }
+  const raw = await res.text();
+  if (raw === ontoRaw) return;
+  ontoRaw = raw;
+  onto = JSON.parse(raw);
+  ontoLessons = onto.lessons;
+  const ids = Object.keys(onto.local.claims);
+  const alive = ontoSel && (ontoSel.kind === 'claim' ? ids.includes(ontoSel.id) : ontoLessons.some(x => x.id === ontoSel.id));
+  if (!alive) {
+    const first = ids.find(i => onto.local.claims[i].gaps.some(g => g.state !== 'closed')) || ids[0];
+    ontoSel = first ? {kind: 'claim', id: first} : ontoLessons.length ? {kind: 'lesson', id: ontoLessons[0].id} : null;
+  }
+  renderOntology();
+}
+
+function openOntology(claimId) {
+  ontoSel = {kind: 'claim', id: claimId};
+  if (onto) renderOntology();
+  switchView('ontology');
+}
+
+function renderOntology() {
+  if (!onto) return;
+  const L = onto.local, all = document.getElementById('onto-all').checked;
+  const live = onto.lessons.filter(x => x.status !== 'rejected');
+  document.getElementById('onto-global-count').textContent = `${live.filter(x => x.status === 'approved').length} approved · ${live.filter(x => x.status === 'proposed').length} proposed`;
+  const areas = [...new Set(live.map(x => x.area))];
+  document.getElementById('onto-global').innerHTML = areas.map(a => ontoGroup('area:' + a, esc(a),
+    live.filter(x => x.area === a).map(x => ontoRow('lesson', x.id, esc(x.name),
+      x.status === 'approved' ? `${x.problems.length} problems` : `proposed · ${x.problems.length} problem${x.problems.length === 1 ? '' : 's'}`,
+      x.status === 'approved' ? 'signed_off' : 'open')).join(''))).join('')
+    || '<div class="muted">No lessons yet. Agents propose them from recorded dead ends, and you approve them here.</div>';
+
+  document.getElementById('onto-goal').textContent = `Local · ${L.goal}`;
+  document.getElementById('onto-scan').innerHTML = (L.scanned_at
+    ? `Lean read ${esc(L.scanned_at.slice(0, 16).replace('T', ' '))}Z.`
+    : 'Lean has not been read, so unproved assumptions are not shown. Run <code>mathdesk ontology scan</code>.')
+    + (L.scanned_at && L.skipped.length ? ` Not read: ${esc(L.skipped.map(x => x.claim).join(', '))}.` : '')
+    + (L.missing.length ? ` Theorems not found: ${esc(L.missing.map(x => typeof x === 'string' ? x : Object.values(x).join(' ')).join(', '))}.` : '');
+  const near = ontoNear();
+  document.getElementById('onto-local').innerHTML = L.branches.map(b => {
+    const ns = b.claims.map(i => L.claims[i]);
+    // Quiet claims are folded away so the ones that need attention are easy to see.
+    const show = all || ns.length <= 6 ? ns : ns.filter(n => n.gaps.length || n.dead_ends.length || n.working.length
+      || !PASSED.includes(n.status) || near.has('claim:' + n.id) || (ontoSel && ontoSel.id === n.id));
+    const rows = show.map(n => {
+      const [tag, style] = claimTag(n);
+      const dead = n.dead_ends.length ? `<span class="muted" style="font-size:12px;white-space:nowrap">${n.dead_ends.length} dead end${n.dead_ends.length === 1 ? '' : 's'}</span>` : '';
+      return ontoRow('claim', n.id, `<span class="mono muted">${esc(n.id)}</span> ${esc(n.title)}`, tag, style, dead);
+    }).join('');
+    const hidden = ns.length - show.length;
+    return ontoGroup('branch:' + b.name, `${esc(b.name)} <span class="muted">· ${ns.length}</span>`,
+      rows + (hidden ? `<div class="muted" style="padding:6px 10px">${hidden} more with nothing open</div>` : ''));
+  }).join('') || '<div class="muted">No claims yet.</div>';
+  renderOntoDetail();
+}
+
+function ontoGroup(key, label, body) {
+  return `<details data-key="${esc(key)}" ${ontoClosed.has(key) ? '' : 'open'}><summary>${label}</summary><div class="onto-kids">${body}</div></details>`;
+}
+
+function ontoSection(label, items) {
+  return items.length ? `<div class="onto-label">${label}</div><ul class="onto-list">${items.map(x => `<li>${x}</li>`).join('')}</ul>` : '';
+}
+
+function deadEnd(f) {
+  return `<strong>${esc(f.pattern_tag)}</strong>${f.strategy ? ': ' + esc(f.strategy) : ''} <span class="muted">Broke at: ${esc(f.breaks_at)}</span>`;
+}
+
+function claimDetail(n) {
+  const prover = b => `${esc(b.claim)} <code>${esc(b.theorem)}</code>${b.needs.length ? `, but only given ${esc(b.needs.join('; '))}` : ''}${b.passed ? '' : ' (not through a gate yet)'}`;
+  const open = n.gaps.filter(g => g.state !== 'closed'), closed = n.gaps.filter(g => g.state === 'closed');
+  const [tag, style] = claimTag(n);
+  const linked = u => `${esc(u.claim)}${u.copied ? ' (copied)' : ''}${u.recorded ? '' : ' <span class="muted">not in the recorded dependencies</span>'}`;
+  const lessons = onto.lessons.filter(x => x.status !== 'rejected' && x.evidence.some(e => e.project === onto.local.project && e.claim_id === n.id));
+  return `<div class="between"><span class="mono muted">${esc(n.id)} · ${esc(n.branch)}</span><span class="badge st-${esc(style)}">${esc(tag)}</span></div>
+    <h3 class="inspector-title" style="margin:8px 0 4px">${esc(n.title)}</h3>
+    <div class="muted" style="font-size:12.5px">Desk status: ${esc(n.status.replace(/_/g, ' '))}</div>
+    ${n.lean === 'changed' ? '<div class="explain-box" style="margin-top:10px">The commit changed since Lean was last read, so this may be out of date.</div>' : ''}
+    ${n.lean === 'unread' ? '<div class="explain-box" style="margin-top:10px">Lean not read for this claim, so any unproved assumptions are unknown.</div>' : ''}
+    ${ontoSection('Still assumes', open.map(g => `<code>${esc(g.name)}</code>: ${esc(g.statement)}`))}
+    ${ontoSection('Partly proved by', open.flatMap(g => g.partly_by.map(prover)))}
+    ${ontoSection('Would close it once it passes a gate', open.flatMap(g => g.closed_by.map(prover)))}
+    ${ontoSection('Assumed here, proved elsewhere', closed.map(g => `<code>${esc(g.name)}</code> by ${g.closed_by.filter(b => b.passed).map(prover).join(', ')}`))}
+    ${ontoSection('Helps close', n.closes.map(c => `<code>${esc(c.name)}</code> in ${esc(c.claim)}${c.fully ? '' : ' (partly)'}`))}
+    ${ontoSection('Dead ends', n.dead_ends.map(deadEnd))}
+    ${ontoSection('What survived', n.dead_ends.filter(f => f.salvage).map(f => esc(f.salvage)))}
+    ${ontoSection('Only holds when', n.limits.map(x => esc(x.statement)))}
+    ${ontoSection('Uses', n.uses.map(linked))}
+    ${ontoSection('Used by', n.used_by.map(linked))}
+    ${ontoSection('Being worked on', n.working.map(w => `${esc(w.summary)} <span class="muted">${esc(w.session)}</span>`))}
+    ${ontoSection('Lessons it taught', lessons.map(x => esc(x.name)))}`;
+}
+
+function lessonDetail(x) {
+  const ready = x.problems.length >= 2;
+  const buttons = x.status === 'rejected' ? '' : `<div class="row" style="margin-top:14px">
+    ${x.status === 'proposed' ? `<button class="btn btn-emerald btn-sm" data-decide="approve" data-id="${esc(x.id)}" ${ready ? '' : 'disabled'}>Approve</button>` : ''}
+    <button class="btn btn-sm" data-decide="reject" data-id="${esc(x.id)}">${x.status === 'approved' ? 'Withdraw' : 'Reject'}</button>
+    ${x.status === 'proposed' && !ready ? '<span class="muted">Needs a dead end from a second problem.</span>' : ''}</div>`;
+  return `<div class="between"><span class="mono muted">${esc(x.id)} · ${esc(x.area)}</span><span class="badge st-${x.status === 'approved' ? 'signed_off' : x.status === 'rejected' ? 'stale' : 'open'}">${esc(x.status)}</span></div>
+    <h3 class="inspector-title" style="margin:8px 0 4px">${esc(x.name)}</h3>
+    <div style="font-size:13.5px;line-height:1.5">${esc(x.lesson)}</div>
+    ${ontoSection('Learned from', x.evidence.map(e => `${esc(e.project)} ${esc(e.claim_id)}: <strong>${esc(e.pattern_tag)}</strong> <span class="muted">${esc(e.breaks_at)}</span>`))}
+    ${x.status === 'approved' ? ontoSection('Did it help?', [`Shown to ${x.shown} agent${x.shown === 1 ? '' : 's'}; the same mistake was recorded ${x.repeats} time${x.repeats === 1 ? '' : 's'} since approval.`]) : ''}
+    ${buttons}`;
+}
+
+async function renderOntoDetail() {
+  const box = document.getElementById('onto-detail'), pre = document.getElementById('onto-agent');
+  if (!ontoSel) { box.innerHTML = '<div class="muted">Nothing here yet.</div>'; pre.textContent = ''; return; }
+  const sel = ontoSel;
+  if (sel.kind === 'lesson') {
+    const x = onto.lessons.find(y => y.id === sel.id);
+    box.innerHTML = lessonDetail(x);
+    pre.textContent = x.status === 'approved' ? `Agents on every problem can see:\n\n${x.name}\n${x.lesson}`
+      : x.status === 'proposed' ? `Only agents on ${x.problems.join(' and ')} see this, marked as not approved.` : 'Nothing: this lesson was rejected.';
+    return;
+  }
+  box.innerHTML = claimDetail(onto.local.claims[sel.id]);
+  const res = await fetch('/api/ontology/slice/' + encodeURIComponent(sel.id));
+  if (ontoSel !== sel) return;
+  pre.textContent = res.ok ? JSON.stringify(await res.json(), null, 2) : 'Could not load.';
+}
+
+document.addEventListener('click', async ev => {
+  const row = ev.target.closest('[data-onto]');
+  if (row) {
+    ontoSel = {kind: row.dataset.onto, id: row.dataset.id};
+    renderOntology();
+    const again = [...document.querySelectorAll('[data-onto]')].find(r => r.dataset.onto === ontoSel.kind && r.dataset.id === ontoSel.id);
+    if (again) again.focus({preventScroll: true});
+    return;
+  }
+  const btn = ev.target.closest('[data-decide]');
+  if (!btn) return;
+  btn.disabled = true;
+  const res = await fetch(`/api/ontology/lessons/${encodeURIComponent(btn.dataset.id)}/${btn.dataset.decide}`, {method: 'POST'});
+  const d = await res.json();
+  toast(res.ok ? `${d.name}: ${d.status}` : d.detail);
+  if (scopeLevel === 'hub') await openGlobalHub(); else await refreshOntology();
+});
+
+document.addEventListener('toggle', ev => {
+  const key = ev.target.dataset && ev.target.dataset.key;
+  if (key) ev.target.open ? ontoClosed.delete(key) : ontoClosed.add(key);
+}, true);
 
 function toggleDagMode() {
   dagMode = dagMode === 'svg' ? 'mermaid' : 'svg';
@@ -1062,7 +1131,7 @@ function toast(msg) {
 }
 
 function esc(s) {
-  return String(s || '').replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;');
+  return String(s || '').replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;').replace(/'/g,'&#39;');
 }
 
 function statusColor(s) {
@@ -1444,7 +1513,7 @@ function renderInspector() {
         <h3 class="inspector-title">${esc(claim.title)}</h3>
       </div>
       <div class="row">
-        <button class="btn btn-sm" style="border-color:rgba(251,191,36,0.45);color:var(--amber)" onclick="openTaskH2('${claim.id}')">Task Harness² (L2) →</button>
+        <button class="btn btn-sm" onclick="openOntology('${esc(claim.id)}')">Ontology →</button>
         <button class="btn btn-sm" onclick="expandProofReader()">Expand ⤢</button>
         ${obsLink}${signBtn}
       </div>
@@ -1486,40 +1555,6 @@ async function openInObsidian(id) {
   else { toast('Could not launch Obsidian'); }
 }
 
-async function approvePatch(id) {
-  const res = await fetch('/api/patches/' + encodeURIComponent(id) + '/approve', {method:'POST'});
-  if (res.ok) { const d = await res.json(); toast(`Promoted ${id} → ${d.harness_version}`); await refresh(); }
-}
-
-async function scanEvolve() {
-  const res = await fetch('/api/evolve/scan', {method:'POST'});
-  if (res.ok) { const d = await res.json(); toast(`Harness scan complete (${d.proposed.length} new)`); await refresh(); }
-}
-
-async function runEvals() {
-  const res = await fetch('/api/evals/run', {method:'POST'});
-  if (res.ok) { const d = await res.json(); toast(`Evals: ${d.passed}/${d.total} passed`); await refresh(); }
-}
-
-async function promoteEval(filename) {
-  const res = await fetch('/api/evals/promote/' + encodeURIComponent(filename), {method:'POST'});
-  if (res.ok) { toast(`Promoted ${filename} into permanent eval suite`); await runEvals(); }
-}
-
-async function reflectSkill() {
-  const res = await fetch('/api/skillopt/reflect', {method:'POST'});
-  if (res.ok) {
-    const d = await res.json();
-    toast(d.candidate ? `SkillOpt proposed v${d.candidate.version} (${d.candidate.delta_chars} chars)` : 'No new failure patterns to reflect');
-    await refresh();
-  }
-}
-
-async function promoteSkill(id) {
-  const res = await fetch('/api/skillopt/' + encodeURIComponent(id) + '/promote', {method:'POST'});
-  if (res.ok) { const d = await res.json(); toast(`Promoted best_skill.md → v${d.version}`); closeModal(); await refresh(); }
-}
-
 function openModal(kicker, title, bodyHtml, actionHtml = '') {
   document.getElementById('modal-kicker').textContent = kicker;
   document.getElementById('modal-title').textContent = title;
@@ -1530,94 +1565,6 @@ function openModal(kicker, title, bodyHtml, actionHtml = '') {
 
 function closeModal() {
   document.getElementById('modal-backdrop').classList.remove('open');
-}
-
-async function inspectEval(filename) {
-  const res = await fetch('/api/evals/file/' + encodeURIComponent(filename));
-  if (!res.ok) return;
-  const d = await res.json();
-  const action = d.kind === 'candidate'
-    ? `<button class="btn btn-emerald btn-sm" onclick="promoteEval('${esc(d.filename)}'); closeModal();">Promote to Suite</button>`
-    : `<span class="badge st-signed_off">Active Eval</span>`;
-  openModal(
-    `LIVING EVAL · ${d.kind.toUpperCase()}`,
-    d.filename,
-    `<div class="explain-box"><strong>What this eval verifies:</strong><br/>${esc(d.explanation)}</div>
-     <div class="muted mono" style="font-size:10.5px;text-transform:uppercase;letter-spacing:.1em">Pytest Source (${esc(d.path)})</div>
-     <pre class="code-box">${esc(d.content)}</pre>`,
-    action
-  );
-}
-
-async function inspectH2Component(compName, globalOnly = false, claimId = '') {
-  const qs = claimId ? ('?claim_id=' + encodeURIComponent(claimId)) : '';
-  const res = await fetch('/api/h2/layered/' + encodeURIComponent(compName) + qs);
-  if (!res.ok) return;
-  const d = await res.json();
-  const layers = d.layers || {};
-  const scriptsHtml = (d.scripts && d.scripts.length)
-    ? `<div class="muted mono" style="font-size:10.5px;text-transform:uppercase;letter-spacing:.1em">Promoted Helper Scripts</div><div class="row">${d.scripts.map(s => `<span class="pill">${esc(s)}</span>`).join('')}</div>`
-    : '';
-  const renderLayer = (tag, color, path, content) => `
-    <div class="layer-box">
-      <div class="layer-head">
-        <span class="mono" style="font-size:11px;font-weight:600;color:${color}">${tag}</span>
-        <span class="muted mono" style="font-size:10px">${esc(path || '—')}</span>
-      </div>
-      <pre class="code-box" style="margin:0;border:none;border-radius:0">${esc(content || '(No local additions at this layer — inherits from parent)')}</pre>
-    </div>
-  `;
-  let body = `<div class="explain-box"><strong>Role in Harness²:</strong> ${esc(d.description)}</div>${scriptsHtml}`;
-  body += renderLayer('L0 · GLOBAL (~/.mathdesk/harness2/)', 'var(--cobalt)', layers.global?.path, layers.global?.content);
-  if (!globalOnly) {
-    body += renderLayer('L1 · PROJECT (.mathdesk/harness2/)', 'var(--emerald)', layers.project?.path, layers.project?.content);
-  }
-  if (claimId) {
-    body += renderLayer(`L2 · TASK (${claimId})`, 'var(--amber)', layers.task?.path, layers.task?.content);
-  }
-  openModal(
-    `HARNESS² 3-LAYER INSPECTOR · ${d.file}`,
-    d.component,
-    body,
-    `<span class="badge st-signed_off">L0 → L1 → L2</span>`
-  );
-}
-
-async function promoteHarness2Global() {
-  const res = await fetch('/api/h2/promote-global', {method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify({})});
-  if (res.ok) {
-    const d = await res.json();
-    toast(`Distilled ${d.promoted_count} edit(s) → L0 Global Harness² (evals ${d.eval_summary})`);
-    await refresh();
-  }
-}
-
-async function reflectHarness2() {
-  const res = await fetch('/api/h2/reflect', {method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify({})});
-  if (res.ok) {
-    const d = await res.json();
-    toast(`Harness² Reflect: promoted ${d.promoted_count} edits (evals ${d.eval_summary})`);
-    await refresh();
-  }
-}
-
-async function inspectSkill(skillId) {
-  const res = await fetch('/api/skillopt/' + encodeURIComponent(skillId));
-  if (!res.ok) return;
-  const v = await res.json();
-  const action = v.status === 'candidate'
-    ? `<button class="btn btn-emerald btn-sm" onclick="promoteSkill('${esc(v.id)}')">Promote v${v.version}</button>`
-    : (v.status === 'archived' ? `<button class="btn btn-sm" onclick="promoteSkill('${esc(v.id)}')">Rollback to v${v.version}</button>` : `<span class="badge st-signed_off">Active</span>`);
-  openModal(
-    `SKILLOPT VERSION · v${v.version} (${v.ops_count} ops · ${v.delta_chars} chars · val ${v.val_passed}/${v.val_total})`,
-    `best_skill.md v${v.version}`,
-    `<div class="explain-box"><strong>Why SkillOpt proposed this edit:</strong><br/>${esc(v.rationale)}<br/><br/><strong>How it works:</strong> SkillOpt treats <code>best_skill.md</code> as a compact trainable guideline injected into Claude, GPT, and Gemini on every bootstrap. Edits are bounded by a textual learning rate and gated by the eval suite.</div>
-     <div class="muted mono" style="font-size:10.5px;text-transform:uppercase;letter-spacing:.1em">Unified Diff</div>
-     <pre class="code-box">${esc(v.diff_summary || '(Initial baseline version — no diff)')}</pre>
-     <div class="muted mono" style="font-size:10.5px;text-transform:uppercase;letter-spacing:.1em">Full best_skill.md Content</div>
-     <pre class="code-box">${esc(v.content)}</pre>`,
-    action
-  );
 }
 
 async function sendCouncil() {
@@ -1802,36 +1749,9 @@ async function queueStrategist() {
   }
 }
 
-async function inspectPatch(patchId) {
-  const res = await fetch('/api/patches/' + encodeURIComponent(patchId));
-  if (!res.ok) return;
-  const d = await res.json();
-  const p = d.patch;
-  const action = p.status === 'proposed' && p.eval_passed
-    ? `<button class="btn btn-emerald btn-sm" onclick="approvePatch('${esc(p.id)}'); closeModal();">Promote Upgrade</button>`
-    : `<span class="badge st-signed_off">${esc(p.status)}</span>`;
-  openModal(
-    `HARNESS UPGRADE · ${p.id} (pattern: ${p.pattern_tag})`,
-    p.title,
-    `<div class="explain-box"><strong>What changed & why:</strong><br/>${esc(p.diff_summary)}<br/><br/><strong>Eval Gate:</strong> ${p.eval_passed ? 'Passed 100% of living evals ✓' : 'Failed eval gate'}</div>
-     <div class="muted mono" style="font-size:10.5px;text-transform:uppercase;letter-spacing:.1em">Generated File (${esc(p.target_file)})</div>
-     <pre class="code-box">${esc(d.file_content || '(File not found on disk)')}</pre>`,
-    action
-  );
-}
-
 async function compileProof() {
   const res = await fetch('/api/manuscript/compile', {method:'POST'});
   if (res.ok) { const d = await res.json(); toast(`Compiled manuscript → ${d.markdown_path.split('/').pop()}`); }
-}
-
-async function distillHierarchy() {
-  const res = await fetch('/api/hierarchy/distill', {method:'POST'});
-  if (res.ok) {
-    const d = await res.json();
-    toast(`Distilled +${(d.domain_distilled||[]).length} domain, +${(d.global_distilled||[]).length} global`);
-    await refresh();
-  }
 }
 
 async function pullLtsProblem() {
@@ -1852,34 +1772,14 @@ function renderState(s) {
     }
   }
   renderBreadcrumb();
-  document.getElementById('harness').textContent = `harness ${s.harness_version}`;
   document.getElementById('mode-pill').textContent = `mode: ${s.mode || 'research'}`;
   const ltsBtn = document.getElementById('btn-lts-pull');
   if (ltsBtn) ltsBtn.style.display = s.mode === 'lefttosolve' ? 'inline-flex' : 'none';
 
-  const hi = s.hierarchy || { domains: [], problems: [], distilled: [] };
-  const hiEl = document.getElementById('hierarchy-panel');
-  if (hiEl) {
-    const domPills = (hi.domains || []).map(d => `<span class="pill">domain:${esc(d)}</span>`).join(' ');
-    const probPills = (hi.problems || []).slice(0, 6).map(p => `<span class="pill">prob:${esc(p)}</span>`).join(' ');
-    const distRows = (hi.distilled || []).slice(0, 5).map(d => `
-      <div class="feed-item">
-        <div class="between">
-          <code class="mono">${esc(d.pattern_tag)}</code>
-          <span class="badge ${d.scope === 'global' ? 'st-signed_off' : 'st-gate1_pass'}">${esc(d.scope)} · ${esc(d.domain_tag)}</span>
-        </div>
-        <div class="muted" style="margin-top:4px">${esc(d.summary)}</div>
-        <div class="muted mono" style="font-size:10px;margin-top:3px">from: ${esc((d.source_problems||[]).join(', '))} → ${esc(d.target_artifact)}</div>
-      </div>
-    `).join('');
-    hiEl.innerHTML = `<div class="row" style="margin-bottom:8px">${domPills} ${probPills}</div>` + (distRows || '<div class="muted">Click "Distill Learnings" to promote recurring problem-local lessons into domain playbooks & global skills/evals.</div>');
-  }
   document.getElementById('claim-count').textContent = `${s.claims.length} claims`;
 
   const m = s.metrics;
-  const lastEval = (m.recent_eval_runs || [])[0];
-  const evalRate = lastEval && lastEval.total > 0 ? `${lastEval.passed}/${lastEval.total}` : '—';
-  const evalPct = lastEval && lastEval.total > 0 ? `${Math.round((lastEval.passed / lastEval.total) * 100)}% pass` : 'run evals';
+  const ont = s.ontology || {};
   if (s.mode === 'lefttosolve') {
     const lts = s.lts_leases || [];
     const nSub = lts.filter(l => l.status === 'submitted').length;
@@ -1890,42 +1790,16 @@ function renderState(s) {
       <div class="kpi"><div><div class="kpi-label">Submitted / PRs</div><div class="kpi-val" style="color:var(--emerald)">${nSub}</div></div><div class="kpi-sub">of ${lts.length} attempted</div></div>
       <div class="kpi"><div><div class="kpi-label">In Flight (Solo)</div><div class="kpi-val" style="color:var(--cobalt)">${nSolo}</div></div><div class="kpi-sub">${nEsc} escalated</div></div>
       <div class="kpi"><div><div class="kpi-label">Released / Upstream</div><div class="kpi-val">${nRel}</div></div><div class="kpi-sub">${m.total_failures} dead ends</div></div>
-      <div class="kpi"><div><div class="kpi-label">Overall Evals</div><div class="kpi-val" style="color:${lastEval && lastEval.failed===0 ? 'var(--emerald)' : 'var(--amber)'}">${evalRate}</div></div><div class="kpi-sub">${evalPct}</div></div>
+      <div class="kpi"><div><div class="kpi-label">Open Gaps</div><div class="kpi-val" style="color:${ont.open_gaps ? 'var(--amber)' : 'var(--ink)'}">${ont.scanned ? ont.open_gaps : '—'}</div></div><div class="kpi-sub">${ont.scanned ? 'still assumed' : 'Lean not read yet'}</div></div>
     `;
   } else {
     document.getElementById('kpis').innerHTML = `
       <div class="kpi"><div><div class="kpi-label">Total Claims</div><div class="kpi-val">${m.total_claims}</div></div><div class="kpi-sub">${m.claims_by_status.in_progress || 0} active</div></div>
       <div class="kpi"><div><div class="kpi-label">Gate 3 Signed Off</div><div class="kpi-val" style="color:var(--emerald)">${m.claims_by_status.signed_off || 0}</div></div><div class="kpi-sub">${m.claims_by_status.gate2_pass || 0} ready</div></div>
-      <div class="kpi"><div><div class="kpi-label">Overall Evals</div><div class="kpi-val" style="color:${lastEval && lastEval.failed===0 ? 'var(--emerald)' : 'var(--amber)'}">${evalRate}</div></div><div class="kpi-sub">${evalPct}</div></div>
-      <div class="kpi"><div><div class="kpi-label">Failure Wiki / Upgrades</div><div class="kpi-val">${m.total_failures}</div></div><div class="kpi-sub">${(s.harness_patches || []).length} proposals</div></div>
+      <div class="kpi"><div><div class="kpi-label">Open Gaps</div><div class="kpi-val" style="color:${ont.open_gaps ? 'var(--amber)' : 'var(--ink)'}">${ont.scanned ? ont.open_gaps : '—'}</div></div><div class="kpi-sub">${ont.scanned ? 'still assumed' : 'Lean not read yet'}</div></div>
+      <div class="kpi"><div><div class="kpi-label">Dead Ends</div><div class="kpi-val">${m.total_failures}</div></div><div class="kpi-sub">${ont.lessons_waiting || 0} lessons to decide</div></div>
     `;
   }
-
-  document.getElementById('eval-summary-pill').textContent = lastEval
-    ? `${lastEval.passed}/${lastEval.total} passed · ${lastEval.harness_version}`
-    : 'no runs yet';
-
-  document.getElementById('eval-runs').innerHTML = (m.recent_eval_runs || []).slice(0, 5).map(r => `
-    <div class="feed-item between">
-      <div>
-        <code class="mono">${esc(r.id)}</code>
-        <span class="muted mono"> · ${esc(r.harness_version)} (${esc(r.tier)})</span>
-      </div>
-      <span class="badge ${r.failed === 0 ? 'st-signed_off' : 'st-stale'}">${r.passed}/${r.total} pass</span>
-    </div>
-  `).join('') || '<div class="muted">No eval runs yet. Click "Run Eval Suite Now".</div>';
-
-  const ef = s.eval_files || { active: [], candidates: [] };
-  const activeHtml = ef.active.map(f => `
-    <div class="feed-item between clickable" onclick="inspectEval('${esc(f)}')"><code class="mono">${esc(f)}</code><span class="badge st-signed_off">active · inspect</span></div>
-  `).join('');
-  const candHtml = ef.candidates.map(f => `
-    <div class="feed-item between clickable" onclick="inspectEval('${esc(f)}')">
-      <code class="mono">${esc(f)}</code>
-      <button class="btn btn-emerald btn-sm" onclick="event.stopPropagation(); promoteEval('${esc(f)}')">Promote</button>
-    </div>
-  `).join('');
-  document.getElementById('eval-files').innerHTML = (activeHtml + candHtml) || '<div class="muted">No eval files found.</div>';
 
   const mr = Object.entries(m.model_reviews || {});
   document.getElementById('model-scorecard').innerHTML = mr.length ? `
@@ -1952,7 +1826,8 @@ function renderState(s) {
   renderTaskQueue(s);
   document.getElementById('tb-council').textContent = cm.length + sp.length;
   document.getElementById('tb-takeovers').textContent = tk.length;
-  document.getElementById('tb-evals').textContent = evalRate;
+  document.getElementById('tb-ontology').textContent = ont.scanned ? ont.open_gaps : '—';
+  if (activeView === 'ontology') refreshOntology();
 
   // Render Connected Roster by Role Lanes
   const roleLaneList = ['strategist', 'author', 'reviewer', 'explorer', 'proof_writer', 'auto'];
@@ -2109,83 +1984,6 @@ function renderState(s) {
     </div>
   `).join('') || '<div class="muted">No traces recorded yet.</div>';
 
-  document.getElementById('patterns').innerHTML = Object.entries(m.failure_patterns || {}).map(
-    ([k, v]) => `<span class="pill">${esc(k)}: ${v}</span>`
-  ).join('') || '<span class="muted">No recurring patterns yet.</span>';
-
-  document.getElementById('failures').innerHTML = s.failures.slice(0, 5).map(f => `
-    <div class="feed-item">
-      <div class="between">
-        <code class="mono" style="color:var(--coral)">${esc(f.pattern_tag)}</code>
-        <span class="muted mono">${esc(f.model_family)}</span>
-      </div>
-      <div style="margin-top:4px">${esc(f.strategy)}</div>
-      <div class="muted" style="margin-top:3px"><strong>Breaks at:</strong> ${esc(f.breaks_at)}</div>
-    </div>
-  `).join('') || '<div class="muted">No dead ends logged yet.</div>';
-
-  // Render Harness² 8-Component Grid + Task Recursion Log
-  const h2 = s.harness2 || { components: [], steps: [] };
-  const h2Comps = h2.components || [];
-  const h2Steps = h2.steps || [];
-  const h2Pill = document.getElementById('h2-summary-pill');
-  if (h2Pill) h2Pill.textContent = `${h2Comps.length} components · ${h2Steps.length} recursion steps`;
-  const h2Grid = document.getElementById('h2-components-grid');
-  if (h2Grid) {
-    h2Grid.innerHTML = h2Comps.map(c => `
-      <button class="h2-card" onclick="inspectH2Component('${esc(c.name)}')">
-        <div class="between">
-          <strong class="mono" style="font-size:12px;color:var(--ink)">${esc(c.name)}</strong>
-          <span class="muted mono" style="font-size:10px">${c.lines}L</span>
-        </div>
-        <div class="muted" style="font-size:11.5px;line-height:1.35">${esc(c.description)}</div>
-      </button>
-    `).join('');
-  }
-  const h2StepsEl = document.getElementById('h2-steps-list');
-  if (h2StepsEl) {
-    h2StepsEl.innerHTML = h2Steps.slice(0, 8).map(st => `
-      <div class="feed-item">
-        <div class="between">
-          <span class="mono" style="font-size:11.5px"><strong>${esc(st.claim_id)}</strong> · <code>${esc(st.component)}</code> · ${esc(st.editor_model)}</span>
-          <span class="badge st-${st.status === 'persisted' || st.status === 'composed' ? 'signed_off' : (st.status === 'probed_discard' ? 'stale' : 'gate1_pass')}">${esc(st.status)}</span>
-        </div>
-        <div class="muted" style="margin-top:4px;font-size:12px">${esc(st.rationale)}</div>
-        ${st.probe_result ? `<div class="muted mono" style="margin-top:3px;font-size:10.5px">probe: ${esc(st.probe_result)}</div>` : ''}
-      </div>
-    `).join('') || '<div class="muted">No task-level Propose → Probe → Compose steps recorded yet. Agents can run <code>mathdesk h2 propose</code> / <code>probe</code> / <code>compose</code> or use MCP tools.</div>';
-  }
-
-  const sk = s.skillopt || { active: null, versions: [] };
-  const skItems = (sk.versions || []).slice(0, 4).map(v => `
-    <div class="feed-item clickable" onclick="inspectSkill('${esc(v.id)}')">
-      <div class="between">
-        <span class="mono"><strong>best_skill.md v${v.version}</strong> <span class="muted">(${v.ops_count} ops · ${v.delta_chars}ch)</span></span>
-        <span class="badge st-${v.status === 'active' ? 'signed_off' : (v.status === 'candidate' ? 'gate1_pass' : 'open')}">${esc(v.status)}</span>
-      </div>
-      <div class="muted" style="margin:4px 0">${esc(v.rationale)}</div>
-      <div class="between">
-        <span class="muted mono">val: ${v.val_passed}/${v.val_total} · click to inspect diff</span>
-        ${v.status === 'candidate' ? `<button class="btn btn-emerald btn-sm" onclick="event.stopPropagation(); promoteSkill('${esc(v.id)}')">Promote v${v.version}</button>` : ''}
-        ${v.status === 'archived' ? `<button class="btn btn-sm" onclick="event.stopPropagation(); promoteSkill('${esc(v.id)}')">Rollback</button>` : ''}
-      </div>
-    </div>
-  `).join('');
-  document.getElementById('skillopt-panel').innerHTML = skItems || '<div class="muted">No SkillOpt versions yet.</div>';
-
-  document.getElementById('patches').innerHTML = (s.harness_patches || []).slice(0, 4).map(p => `
-    <div class="feed-item clickable" onclick="inspectPatch('${esc(p.id)}')">
-      <div class="between">
-        <code class="mono">${esc(p.id)}</code>
-        <span class="badge st-${p.status === 'promoted' ? 'signed_off' : 'gate1_pass'}">${esc(p.status)}</span>
-      </div>
-      <div style="margin:5px 0">${esc(p.title)}</div>
-      <div class="between">
-        <span class="muted mono">${esc(p.target_file)} · inspect</span>
-        ${p.status === 'proposed' && p.eval_passed ? `<button class="btn btn-emerald btn-sm" onclick="event.stopPropagation(); approvePatch('${p.id}')">Promote</button>` : ''}
-      </div>
-    </div>
-  `).join('') || '<div class="muted">No harness patches proposed yet.</div>';
 }
 
 async function refresh() {
@@ -2597,6 +2395,7 @@ def create_app(config: ProjectConfig | None = None) -> FastAPI:
             "takeover_suggestions": detect_takeover_suggestions(cfg, db),
             "meandering_alerts": detect_meandering_alerts(cfg, db),
             "eval_files": {"active": active_evals, "candidates": cand_evals},
+            "ontology": summary(cfg, db),
             "metrics": db.get_metrics_summary(),
             "recent_traces": list_recent_traces(cfg.traces_dir, limit=10),
         }
@@ -2612,6 +2411,7 @@ def create_app(config: ProjectConfig | None = None) -> FastAPI:
             "active_project_slug": cfg.project_slug,
             "projects": list_registered_projects(active_config=cfg),
             "global_harness": get_global_harness_overview(),
+            "lessons": LessonStore().list(),
             "domains": list_global_domains(),
         }
 
@@ -2913,6 +2713,23 @@ def create_app(config: ProjectConfig | None = None) -> FastAPI:
             return reject_strategy_proposal(cfg, db, proposal_id)
         except KeyError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+    @app.get("/api/ontology")
+    def get_ontology() -> dict[str, Any]:
+        return overview(cfg, db)
+
+    @app.get("/api/ontology/slice/{claim_id}")
+    def get_ontology_slice(claim_id: str) -> dict[str, Any]:
+        if not db.get_claim(claim_id):
+            raise HTTPException(status_code=404, detail=f"Unknown claim: {claim_id}")
+        return agent_slice(cfg, db, claim_id)
+
+    @app.post("/api/ontology/lessons/{lesson_id}/{decision}")
+    def decide_lesson(lesson_id: str, decision: Literal["approve", "reject"]) -> dict[str, Any]:
+        try:
+            return LessonStore().decide(lesson_id, approve=decision == "approve", by="human (dashboard)")
+        except LessonError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     @app.post("/api/council/red-team")
     async def red_team_endpoint(body: dict[str, Any]) -> dict[str, Any]:

@@ -2,7 +2,7 @@
 
 from mathdesk.ontology.lessons import LessonError, LessonStore
 from mathdesk.ontology.local import build_local, label_hypothesis, scan
-from mathdesk.ontology.views import agent_slice, open_lessons, overview, search
+from mathdesk.ontology.views import agent_slice, open_lessons, overview, search, summary
 
 __all__ = [
     "LessonError",
@@ -14,4 +14,5 @@ __all__ = [
     "overview",
     "scan",
     "search",
+    "summary",
 ]
