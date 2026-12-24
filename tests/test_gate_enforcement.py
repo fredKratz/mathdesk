@@ -6,6 +6,7 @@ import hashlib
 import json
 import subprocess
 import sys
+import threading
 from pathlib import Path
 
 import pytest
@@ -406,6 +407,35 @@ def test_builtin_gate_reports_axioms_from_lean(tmp_path):
     assert run_claim_gate(cfg, {**claim, "lean_decls": ["demo"]})["verdict"] == "rejected"
     (cfg.repo_path / "Demo.lean").write_text(CLEAN + "#exit\n", encoding="utf-8")
     assert run_claim_gate(cfg, {**claim, "lean_decls": ["demo"]})["verdict"] == "rejected"
+
+
+@pytest.mark.skipif(_find_bin("lake") is None, reason="needs Lean")
+def test_builtin_gate_leaves_a_repo_without_a_manifest_unchanged(tmp_path):
+    cfg, db = _desk(tmp_path, gate_script=None, git=False)
+    _author(cfg, db)
+    (cfg.repo_path / "lakefile.toml").write_text('name = "demo"\n', encoding="utf-8")
+    (cfg.repo_path / "Demo.lean").write_text(CLEAN, encoding="utf-8")
+
+    def files():  # all but the desk's own database
+        paths = [p for p in cfg.repo_path.rglob("*") if ".mathdesk" not in p.parts]
+        return {p: p.stat().st_mtime_ns for p in paths}
+
+    before = files()
+    gate = run_claim_gate(cfg, db.get_claim("C1"))
+    assert gate["verdict"] == "accepted", gate
+    assert files() == before
+
+
+def test_a_gate_run_longer_than_the_lease_keeps_the_lease(tmp_path):
+    slow = "import json, time; time.sleep(3); print(json.dumps({'verdict': 'accepted', 'axioms': []}))"
+    cfg, db = _desk(tmp_path, slow)
+    db.lease_ttl_minutes = 1 / 60  # one second
+    lease = _author(cfg, db)
+    timer = threading.Timer(2, DeskDB(cfg.db_path).expire_stale_leases)  # another agent looking for work
+    timer.start()
+    res = gated_author_submit(cfg, db, lease_id=lease, commit_sha=_commit(cfg), summary="s")
+    timer.join()
+    assert res["gate"]["verdict"] == "accepted"
 
 
 # --- verify and the commit hook ---

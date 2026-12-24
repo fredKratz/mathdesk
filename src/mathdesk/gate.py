@@ -11,8 +11,10 @@ import json
 import os
 import re
 import shlex
+import sqlite3
 import subprocess
 import tempfile
+import threading
 from collections.abc import Iterator
 from contextlib import contextmanager
 from datetime import datetime, timezone
@@ -183,17 +185,25 @@ def _run_builtin_gate(cfg: ProjectConfig, root: Path, lean_file: str, wanted: li
     if missing:
         return _reject(f"not a theorem in {lean_file}: {', '.join(missing)}")
 
-    lake = _find_bin("lake")
-    if lake is None:
-        return _reject("lake not found, so the proof could not be checked")
     first_audit_line = len(source.splitlines()) + 1
     audited = "\n".join([*source.splitlines(), *(f"#print axioms {n}" for n in names)]) + "\n"
     workspace = Path(cfg.lts_lean_project).expanduser() if cfg.lts_lean_project else root
+    env = dict(os.environ)
+    # Without a manifest, Lake would write one into the repo. There are then no packages, so Lean needs only the
+    # repo's own build folder.
+    if (workspace / "lake-manifest.json").is_file():
+        tool, command = "lake", ["env", "lean", "--json"]
+    else:
+        tool, command = "lean", ["--json"]
+        env["LEAN_PATH"] = str(workspace / ".lake" / "build" / "lib" / "lean")
+    binary = _find_bin(tool)
+    if binary is None:
+        return _reject(f"{tool} not found, so the proof could not be checked")
     with tempfile.TemporaryDirectory() as tmp:
         scratch = Path(tmp) / Path(lean_file).name
         scratch.write_text(audited, encoding="utf-8")
         res = subprocess.run(
-            [lake, "env", "lean", "--json", str(scratch)], cwd=workspace, capture_output=True, text=True, check=False
+            [binary, *command, str(scratch)], cwd=workspace, env=env, capture_output=True, text=True, check=False
         )
     output = res.stdout + res.stderr
     if res.returncode != 0:
@@ -257,13 +267,37 @@ def _check_file(
     return res
 
 
+@contextmanager
+def _kept_alive(db: DeskDB, lease: dict[str, Any] | None) -> Iterator[None]:
+    """Renew the lease while the gate runs, which can take longer than the lease lasts."""
+    if lease is None:
+        yield
+        return
+    done = threading.Event()
+
+    def renew() -> None:
+        while not done.wait(db.lease_ttl_minutes * 60 / 4):
+            try:
+                db.heartbeat(lease["id"])
+            except sqlite3.OperationalError:  # the database was busy: try again next time
+                pass
+
+    db.heartbeat(lease["id"])
+    thread = threading.Thread(target=renew, daemon=True)
+    thread.start()
+    try:
+        yield
+    finally:
+        done.set()
+        thread.join()
+
+
 def _enforce(
     cfg: ProjectConfig, db: DeskDB, lease: dict[str, Any] | None, claim: dict[str, Any], commit: str | None
 ) -> dict[str, Any]:
     """Run the gate, log it, and raise GateRefused unless it passes or does not apply."""
-    if lease:
-        db.heartbeat(lease["id"])  # a gate run can take minutes
-    gate = run_claim_gate(cfg, claim, commit)
+    with _kept_alive(db, lease):
+        gate = run_claim_gate(cfg, claim, commit)
     output = gate.pop("output", "")
     cfg.traces_dir.mkdir(parents=True, exist_ok=True)
     stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S%f")
