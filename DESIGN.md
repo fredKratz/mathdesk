@@ -23,7 +23,7 @@ MathDesk mechanizes the disciplined research workflow already proven in `Causal 
 
 ### Non-Negotiable Invariants
 1. **Obsidian owns the math & human sign-off.** Git owns Lean code & CI policy. `.mathdesk/desk.db` owns operational state (leases, runs, provenance, traces, failures, evals).
-2. **Three separate gates:** Gate 1 (Machine CI + kernel replay + negative controls) → Gate 2 (Independent cross-model review with **sealed blind reconstruction**) → Gate 3 (Human sign-off checkbox — agents are mechanically blocked from ticking it).
+2. **Three separate gates:** Gate 1 (Machine CI + kernel replay + negative controls) → Gate 2 (Independent review, by an agent that did not do the work, with **sealed blind reconstruction**) → Gate 3 (Human sign-off checkbox — agents are mechanically blocked from ticking it).
 3. **Never trust self-declared independence.** Independence is computed from append-only provenance `(model_family, harness, session_id, commit_sha)`.
 4. **Every failure compounds.** No dead end, CI rejection, or Gate 2 review finding is lost; each feeds the Failure Wiki and can be promoted into a permanent eval and/or harness upgrade.
 
@@ -86,7 +86,7 @@ Installing the package globally (`uv tool install -e "/path/to/mathdesk"`) expos
    - Project name & slug (e.g., `Causal Equivalence` / `causal-equivalence`).
    - Obsidian project directory (e.g., `~/Vaults/<vault>/Engineering/Projects/Causal Equivalence`).
    - Proof assistant / verifier mode (`lean4`, `lean4+mathlib`, `python-only`, or `custom`).
-   - Target models participating (`claude`, `gpt`, `gemini`) and cross-model review policy (default: *strict different-family Gate 2*).
+   - Target models participating (`claude`, `gpt`, `gemini`) and review policy (default: *any model, but never the session that did the work*).
 2. **Repo Scaffolding (`.mathdesk/` + CI)**
    - Creates `.mathdesk/config.toml`, `.mathdesk/desk.db` (SQLite), `.mathdesk/traces/`, `.mathdesk/harness/`, `.mathdesk/evals/`.
    - Scaffolds generalized Gate 1 verifier (`ci/check.py`, `ci/test.py`, `ci/Audit.lean`, `ci/statement.txt`, plus optional Lean declaration extractor).

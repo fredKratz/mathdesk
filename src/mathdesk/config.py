@@ -25,7 +25,7 @@ class ProjectConfig(BaseModel):
     # Staging a file under these paths runs ci/test.py in the commit hook.
     gate_paths: list[str] = Field(default_factory=lambda: ["ci/"])
     models: list[str] = Field(default_factory=lambda: ["claude", "gpt", "gemini"])
-    strict_cross_model_review: bool = True
+    strict_cross_model_review: bool = False
     allow_subagent_review: bool = True
     enforce_subagent_swarm: bool = True
     lease_ttl_minutes: int = 30

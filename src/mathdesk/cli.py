@@ -27,7 +27,7 @@ from mathdesk.bridges.lefttosolve import (
 )
 from mathdesk.config import load_config
 from mathdesk.db import AtomicityError, DeskDB, IndependenceError
-from mathdesk.gate import GateRefused, gated_author_submit, gated_review_verdict
+from mathdesk.gate import GateRefused, gate_existing_submission, gated_author_submit, gated_review_verdict
 from mathdesk.git_ops import current_branch, head_sha, staged_files
 from mathdesk.hooks.guard import _is_policy_path, check_commit_atomicity, check_obsidian_updated, check_tool_use
 from mathdesk.hooks.tracer import append_trace_event
@@ -321,6 +321,44 @@ def cmd_claim_set_lean(
     console.print(f"[green]Updated {claim_id}[/green] → {lean_file}")
 
 
+@claim_app.command("gate")
+def cmd_claim_gate(
+    claim_id: str = typer.Argument(...),
+    by: str = typer.Option(..., "--by", help="Who is running this. Kept in the audit record."),
+    repo: Optional[Path] = typer.Option(None, "--repo"),
+) -> None:
+    """Run Gate 1 on an author submission that has no gate record, at its original commit."""
+    cfg, db = _ctx(repo)
+    try:
+        res = gate_existing_submission(cfg, db, claim_id=claim_id, by=by)
+    except GateRefused as exc:
+        err_console.print(f"Refused: {exc}", style="red", markup=False)
+        raise typer.Exit(code=1)
+    sync_claim_note_from_db(cfg, db, claim_id)
+    sync_all_views(cfg, db)
+    typer.echo(json.dumps(res, indent=2))
+
+
+@claim_app.command("set-status")
+def cmd_claim_set_status(
+    claim_id: str = typer.Argument(...),
+    status: ClaimStatus = typer.Argument(..., help="open, exploratory, stale, or gate2_pass to restore a review's result."),
+    reason: str = typer.Option(..., "--reason"),
+    by: str = typer.Option(..., "--by", help="Who is making the change. Kept in the audit record."),
+    repo: Optional[Path] = typer.Option(None, "--repo"),
+) -> None:
+    """Correct a wrong claim status and keep an audit record. This cannot grant a gate."""
+    cfg, db = _ctx(repo)
+    try:
+        res = db.set_claim_status(claim_id, status.value, reason=reason, by=by)
+    except ValueError as exc:
+        err_console.print(f"Not changed: {exc}", style="red", markup=False)
+        raise typer.Exit(code=1)
+    sync_claim_note_from_db(cfg, db, claim_id)
+    sync_all_views(cfg, db)
+    typer.echo(json.dumps(res, indent=2))
+
+
 @task_app.command("add")
 def cmd_task_add(
     role: Role = typer.Argument(...),
@@ -526,7 +564,7 @@ def cmd_fail(
 def cmd_submit(
     lease_id: str = typer.Argument(...),
     summary: str = typer.Option(..., "--summary"),
-    commit: str = typer.Option("", "--commit"),
+    commit: str = typer.Option("", "--commit", help="Commit to check and record. Required for an author's Lean claim."),
     axioms: str = typer.Option("", "--axioms", help="Axioms you expect. Only compared with the gate's, which are recorded."),
     skip_obsidian_check: bool = typer.Option(False, "--skip-obsidian-check"),
     repo: Optional[Path] = typer.Option(None, "--repo"),
@@ -538,11 +576,10 @@ def cmd_submit(
         if not ok:
             console.print(f"[red]Blocked:[/red] {reason}")
             raise typer.Exit(code=2)
-    sha = commit or head_sha(cfg.repo_path) or "HEAD"
     ax_list = [a.strip() for a in axioms.split(",") if a.strip()]
     try:
         res = gated_author_submit(
-            cfg, db, lease_id=lease_id, commit_sha=sha, summary=summary, claimed_axioms=ax_list
+            cfg, db, lease_id=lease_id, commit_sha=commit, summary=summary, claimed_axioms=ax_list
         )
     except GateRefused as exc:
         err_console.print(f"Refused: {exc}", style="red", markup=False)

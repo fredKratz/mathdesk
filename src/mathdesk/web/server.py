@@ -1673,8 +1673,8 @@ const ROLE_GUIDE = {
     guardrails: 'Single-writer lock per claim/Lean file; blocked from editing ci/ policy files, merging PRs, or self-reviewing.'
   },
   reviewer: {
-    summary: 'Independent Gate 2 cross-model verifier (sealed blind review).',
-    does: 'Must be a different model family than the author. Submits a blind reconstruction from pinned Lean source BEFORE unsealing vault intent, then reproduces checks locally.',
+    summary: 'Independent Gate 2 verifier (sealed blind review).',
+    does: 'Must not be the agent that did the work; a fresh subagent with its own session ID may be the same model. Submits a blind reconstruction from pinned Lean source BEFORE unsealing vault intent, then reproduces checks locally.',
     guardrails: 'Read-only on the repo; writes append-only review records to Obsidian reviews/.'
   },
   explorer: {
@@ -1695,7 +1695,7 @@ const ROLE_GUIDE = {
   auto: {
     summary: 'Adaptive UCB1 bandit routing.',
     does: 'Lets MathDesk automatically assign the highest-priority eligible task based on each model\\'s learned empirical affinity.',
-    guardrails: 'Still enforces cross-model Gate 2 independence and single-writer locks.'
+    guardrails: 'Still enforces independent Gate 2 review and single-writer locks.'
   }
 };
 

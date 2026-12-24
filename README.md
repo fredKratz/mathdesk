@@ -48,7 +48,7 @@ mathdesk heartbeat L-1234abcd
 # 3. The author fills in the claim note in Obsidian and submits, which runs Gate 1
 mathdesk submit L-1234abcd --summary "Proved by induction" --commit <sha>
 
-# 4. A reviewer from another model family leases the review that was queued
+# 4. A different agent, with its own session ID, leases the review that was queued
 mathdesk bootstrap --model gpt-5.4 --harness codex --session reviewer-1 --role reviewer
 mathdesk submit-blind L-5678efab --reconstruction "The Lean theorem states ..."
 mathdesk submit-verdict L-5678efab --verdict pass --reproduced "mathdesk verify"
@@ -111,8 +111,8 @@ Gate 1 runs by itself at three points, and refuses the action if it fails:
 
 | When | What is checked |
 | --- | --- |
-| An author runs `submit` | the claim's Lean file |
-| A reviewer passes a Lean claim | the same file, which must not have changed since the author submitted it |
+| An author runs `submit` | the claim's Lean file, at the commit given with `--commit` |
+| A reviewer passes a Lean claim | the same file at the same commit |
 | `git commit` | staged Lean files; `ci/test.py` also runs if gate files are staged |
 
 The desk records the axioms the gate reports and the file's SHA-256. `--axioms` on `submit` is only compared with the gate's list. A refused submission changes nothing: you keep the lease, and the gate's output is saved in `.mathdesk/traces/gate-*.log`.
@@ -124,11 +124,18 @@ gate_command = "python3 ci/check.py --lane {lane}"   # also {file}
 gate_paths = ["ci/"]                                 # staging these runs ci/test.py
 ```
 
-`{lane}` is the claim ID and `{file}` its Lean file. The command must exit 0, and its last line must be JSON such as `{"verdict": "accepted", "axioms": ["propext"]}`. Anything else is a rejection, and so is any axiom other than `propext`, `Classical.choice` and `Quot.sound`.
+The gate checks a temporary copy of the submitted commit, so it doesn't matter which branch your main checkout is on. It refuses a commit that doesn't exist, and a proof branch that also changes gate files. A repo with no commits yet is checked as it is on disk.
+
+`{lane}` is the claim ID and `{file}` its Lean file. The command runs inside the temporary copy, and `MATHDESK_REPO` holds the path of the main checkout. The command must exit 0, and its last line must be JSON such as `{"verdict": "accepted", "axioms": ["propext"]}`. Anything else is a rejection, and so is any axiom other than `propext`, `Classical.choice` and `Quot.sound`.
 
 Without `gate_command`, a built-in gate rejects forbidden tokens, compiles the file and reads the axioms of the claim's theorems from Lean.
 
-The claim must name its Lean file. If it doesn't, run `mathdesk claim set-lean C01 Demo.lean --decls demo_sat`. A claim whose file is not a `.lean` file, such as a CI script, skips Gate 1. It is still queued for review but is never marked `gate1_pass`.
+The claim must name its Lean file and, for the built-in gate, its theorems. If it doesn't, run `mathdesk claim set-lean C01 Demo.lean --decls demo_sat`. A claim whose file is not a `.lean` file, such as a CI script, skips Gate 1. It is still queued for review but is never marked `gate1_pass`.
+
+Two commands repair older records. Both ask who is running them (`--by`) and keep an audit record:
+
+- `mathdesk claim gate C01 --by <you>` runs Gate 1 on a submission made before the gate existed, at its original commit. Its review can then pass.
+- `mathdesk claim set-status C01 open --reason "..." --by <you>` corrects a wrong status. It can restore `gate2_pass` only if a passing review is the latest result, and it never sets `gate1_pass` or `signed_off`.
 
 `mathdesk verify` checks the whole repo by hand. It runs `ci/check.py`, then `ci/test.py`. Without `ci/check.py` it checks the `lean_files` in the config, and it fails if there are none.
 
@@ -136,14 +143,14 @@ If your repo has `ci/check.py`, the commit hook calls it with `--staged`, so the
 
 ### Gate 2: independent review
 
-When an author submits, the desk queues a review that excludes the author's session and model family. The review has two steps:
+When an author submits, the desk queues a review that excludes the author's session. The review has two steps:
 
 1. `submit-blind`: the reviewer reads only the Lean code and writes down what it says. The desk then reveals the intended claim.
 2. `submit-verdict`: the reviewer compares the two and records `pass`, `pass_with_findings`, `changes_requested` or `inconclusive`. `changes_requested` reopens the claim and queues a fix.
 
 The desk refuses a verdict without a blind reconstruction. It cannot stop a reviewer from opening the vault note early, so blindness still depends on the reviewer following the protocol.
 
-**Same-family review.** With `allow_subagent_review = true`, which is the default, an agent that bootstraps with `--subagent` can take tasks that exclude its own model family. Only the session exclusion still applies, and the desk takes the flag on trust. Set it to `false` in `.mathdesk/config.toml` if reviews must come from a different family.
+**Who can review.** The same model or model family may review. The only bar is that the reviewer is not the agent that did the work, so give every subagent its own `--session` ID. To require a different model family as well, set `strict_cross_model_review = true` and `allow_subagent_review = false` in `.mathdesk/config.toml`.
 
 ### Gate 3: human sign-off
 
@@ -161,7 +168,7 @@ mathdesk council propose --model claude-opus-5-5 --title "Split C01" --rationale
   --tasks-json '[{"role": "author", "title": "Prove C01a", "claim_id": "C01a"}]'
 ```
 
-`--claim` must name an existing claim or one the proposal creates. Each proposal also queues a critique for another model family. The proposed claims and tasks are not created until the human runs `mathdesk council approve <id>` or approves the proposal on the dashboard.
+`--claim` must name an existing claim or one the proposal creates. Each proposal also queues a critique by another agent. The proposed claims and tasks are not created until the human runs `mathdesk council approve <id>` or approves the proposal on the dashboard.
 
 ## Obsidian vault
 
