@@ -101,6 +101,7 @@ def build_mcp_server(repo_root: Path | None = None) -> MCPServer:
         session_id: str,
         preferred_role: str | None = None,
         claim_id: str | None = None,
+        task_id: str | None = None,
         is_subagent: bool = False,
     ) -> dict[str, Any]:
         """Pull the next eligible task with provenance-enforced independence (supports fresh subagent Gate 2 review in research mode)."""
@@ -111,6 +112,7 @@ def build_mcp_server(repo_root: Path | None = None) -> MCPServer:
             session_id=session_id,
             preferred_role=preferred_role,
             claim_id=claim_id,
+            task_id=task_id,
             is_subagent=allow_sub,
         )
         if res is None:

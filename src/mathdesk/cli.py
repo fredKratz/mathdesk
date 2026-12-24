@@ -105,7 +105,9 @@ app.add_typer(council_app, name="council")
 app.add_typer(lts_app, name="lts")
 app.add_typer(h2_app, name="h2")
 
-console = Console()
+# soft_wrap: piped output must not be broken into 80-column lines.
+console = Console(soft_wrap=True)
+err_console = Console(stderr=True, soft_wrap=True)
 
 
 def _ctx(repo: Optional[Path] = None):
@@ -198,7 +200,7 @@ def cmd_doctor(repo: Optional[Path] = typer.Option(None, "--repo")) -> None:
     """Verify Lean 4 toolchain, CI gate scripts, Obsidian vault, and hooks."""
     cfg = load_config(repo)
     report = check_environment(cfg.repo_path, cfg.vault_path)
-    console.print(json.dumps(report, indent=2))
+    typer.echo(json.dumps(report, indent=2))
 
 
 @app.command("verify")
@@ -206,7 +208,7 @@ def cmd_verify(repo: Optional[Path] = typer.Option(None, "--repo")) -> None:
     """Run Gate 1 machine verification (delegates to repo ci/check.py + ci/test.py when present)."""
     cfg = load_config(repo)
     res = run_repo_gate1(cfg.repo_path, cfg.lean_files, cfg.pinned_statement_file)
-    console.print(json.dumps(res, indent=2))
+    typer.echo(json.dumps(res, indent=2))
     if res.get("verdict") != "accepted":
         raise typer.Exit(code=1)
 
@@ -297,9 +299,13 @@ def cmd_task_add(
 ) -> None:
     cfg, db = _ctx(repo)
     paths = [p.strip() for p in allowed_paths.split(",") if p.strip()]
-    t = db.create_task(role=role.value, title=title, claim_id=claim_id, priority=priority, allowed_paths=paths)
+    try:
+        t = db.create_task(role=role.value, title=title, claim_id=claim_id, priority=priority, allowed_paths=paths)
+    except ValueError as exc:
+        console.print(f"[red]Task not created:[/red] {exc}")
+        raise typer.Exit(code=1)
     sync_all_views(cfg, db)
-    console.print(json.dumps(t, indent=2))
+    typer.echo(json.dumps(t, indent=2))
 
 
 @task_app.command("spawn")
@@ -321,7 +327,7 @@ def cmd_task_spawn(
         description=description,
     )
     sync_all_views(cfg, db)
-    console.print(json.dumps(res, indent=2))
+    typer.echo(json.dumps(res, indent=2))
 
 
 @app.command("intent")
@@ -338,7 +344,7 @@ def cmd_intent(
     rec = db.broadcast_intent(
         session_id=session, model_id=model, summary=summary, claim_id=claim, target_scope=scope
     )
-    console.print(json.dumps(rec, indent=2))
+    typer.echo(json.dumps(rec, indent=2))
 
 
 @app.command("intents")
@@ -348,7 +354,7 @@ def cmd_intents(
 ) -> None:
     """List active intent broadcasts from concurrent agents."""
     _, db = _ctx(repo)
-    console.print(json.dumps(db.list_active_intents(claim_id=claim), indent=2))
+    typer.echo(json.dumps(db.list_active_intents(claim_id=claim), indent=2))
 
 
 @app.command("register")
@@ -365,7 +371,7 @@ def cmd_register(
         session_id=session, model_id=model, agent_harness=harness, pinned_role=role, status="connected"
     )
     directive = build_swarm_directive(cfg, db, model_id=model, agent_harness=harness, session_id=session)
-    console.print(json.dumps({**rec, "swarm_directive": directive}, indent=2))
+    typer.echo(json.dumps({**rec, "swarm_directive": directive}, indent=2))
 
 
 @app.command("bootstrap")
@@ -375,6 +381,7 @@ def cmd_bootstrap(
     session: str = typer.Option(..., "--session", help="Unique session ID"),
     role: Optional[Role] = typer.Option(None, "--role"),
     claim: Optional[str] = typer.Option(None, "--claim"),
+    task: Optional[str] = typer.Option(None, "--task", help="Lease exactly this task ID."),
     subagent: bool = typer.Option(
         False,
         "--subagent",
@@ -392,13 +399,14 @@ def cmd_bootstrap(
             session_id=session,
             preferred_role=role.value if role else None,
             claim_id=claim,
+            task_id=task,
             is_subagent=allow_sub,
         )
     except (IndependenceError, AtomicityError) as exc:
         console.print(f"[red]Blocked:[/red] {exc}")
         raise typer.Exit(code=2)
     if res is None:
-        console.print(json.dumps({"assigned": False}))
+        typer.echo(json.dumps({"assigned": False}))
         return
     append_trace_event(
         cfg.traces_dir,
@@ -410,7 +418,7 @@ def cmd_bootstrap(
     skill_stack = get_hierarchical_skill_stack(cfg, db, claim_id=res["task"]["claim_id"])
     h2 = load_effective_harness(cfg, claim_id=res["task"]["claim_id"])
     directive = build_swarm_directive(cfg, db, model_id=model, agent_harness=harness, session_id=session)
-    console.print(
+    typer.echo(
         json.dumps(
             {
                 "assigned": True,
@@ -437,7 +445,7 @@ def cmd_heartbeat(
 ) -> None:
     """Extend an active lease TTL and check for new team notes or review preemption hints."""
     _, db = _ctx(repo)
-    console.print(json.dumps(db.heartbeat(lease_id, since_note_id=since), indent=2))
+    typer.echo(json.dumps(db.heartbeat(lease_id, since_note_id=since), indent=2))
 
 
 @app.command("release")
@@ -450,7 +458,7 @@ def cmd_release(
     cfg, db = _ctx(repo)
     res = db.release_lease(lease_id, handoff)
     sync_all_views(cfg, db)
-    console.print(json.dumps(res, indent=2))
+    typer.echo(json.dumps(res, indent=2))
 
 
 @app.command("fail")
@@ -478,7 +486,7 @@ def cmd_fail(
     sync_all_views(cfg, db)
     if escalation:
         rec = {**rec, "auto_escalation": escalation}
-    console.print(json.dumps(rec, indent=2))
+    typer.echo(json.dumps(rec, indent=2))
 
 
 @app.command("submit")
@@ -503,7 +511,7 @@ def cmd_submit(
     if res["claim_id"]:
         sync_claim_note_from_db(cfg, db, res["claim_id"])
     sync_all_views(cfg, db)
-    console.print(json.dumps(res, indent=2))
+    typer.echo(json.dumps(res, indent=2))
 
 
 @app.command("submit-blind")
@@ -518,7 +526,7 @@ def cmd_submit_blind(
     lease = db.get_lease(lease_id)
     if lease:
         append_trace_event(cfg.traces_dir, lease["run_id"], "blind_submitted", {"lease_id": lease_id})
-    console.print(json.dumps(res, indent=2))
+    typer.echo(json.dumps(res, indent=2))
 
 
 @app.command("submit-verdict")
@@ -547,7 +555,7 @@ def cmd_submit_verdict(
         sync_claim_note_from_db(cfg, db, res["claim_id"])
     sync_all_views(cfg, db)
     audit = audit_summary(cfg.traces_dir, lease["run_id"], lease["role"]) if lease else {"clean": True}
-    console.print(json.dumps({**res, "review_note": str(note_path), "trace_audit": audit}, indent=2))
+    typer.echo(json.dumps({**res, "review_note": str(note_path), "trace_audit": audit}, indent=2))
 
 
 @app.command("signoff")
@@ -577,7 +585,7 @@ def cmd_eval_run(repo: Optional[Path] = typer.Option(None, "--repo")) -> None:
     cfg, db = _ctx(repo)
     res = run_eval_suite(cfg, db)
     sync_all_views(cfg, db)
-    console.print(json.dumps(res, indent=2))
+    typer.echo(json.dumps(res, indent=2))
     if res["returncode"] != 0:
         raise typer.Exit(code=1)
 
@@ -593,7 +601,7 @@ def cmd_eval_promote(candidate: str = typer.Argument(...), repo: Optional[Path] 
 def cmd_eval_audit_bloat(repo: Optional[Path] = typer.Option(None, "--repo")) -> None:
     """Freehand check: report skills that may be candidates for pruning."""
     cfg, db = _ctx(repo)
-    console.print(json.dumps(audit_harness_bloat(cfg, db), indent=2))
+    typer.echo(json.dumps(audit_harness_bloat(cfg, db), indent=2))
 
 
 @evolve_app.command("scan")
@@ -604,14 +612,14 @@ def cmd_evolve_scan(
     """Scan Failure Wiki patterns, generate learned skills + eval candidates, and gate patches."""
     cfg, db = _ctx(repo)
     patches = scan_and_propose_patches(cfg, db, min_occurrences=min_occurrences)
-    console.print(json.dumps(patches, indent=2))
+    typer.echo(json.dumps(patches, indent=2))
 
 
 @evolve_app.command("list")
 def cmd_evolve_list(repo: Optional[Path] = typer.Option(None, "--repo")) -> None:
     """List proposed, promoted, and rejected harness patches."""
     _, db = _ctx(repo)
-    console.print(json.dumps(list_harness_patches(db), indent=2))
+    typer.echo(json.dumps(list_harness_patches(db), indent=2))
 
 
 @evolve_app.command("approve")
@@ -622,7 +630,7 @@ def cmd_evolve_approve(
     """Promote a gated harness patch and bump harness_version."""
     cfg, db = _ctx(repo)
     res = approve_harness_patch(cfg, db, patch_id)
-    console.print(json.dumps(res, indent=2))
+    typer.echo(json.dumps(res, indent=2))
 
 
 @evolve_app.command("reject")
@@ -633,7 +641,7 @@ def cmd_evolve_reject(
     """Reject a proposed harness patch."""
     _, db = _ctx(repo)
     res = reject_harness_patch(db, patch_id)
-    console.print(json.dumps(res, indent=2))
+    typer.echo(json.dumps(res, indent=2))
 
 
 @skill_app.command("show")
@@ -653,35 +661,35 @@ def cmd_skill_reflect(
     """Run SkillOpt backward-pass reflection on Failure Wiki and propose a bounded skill edit."""
     cfg, db = _ctx(repo)
     cand = reflect_and_propose_from_failures(cfg, db, optimizer_model=model)
-    console.print(json.dumps(cand or {"proposed": False, "message": "No new failure patterns to distill."}, indent=2))
+    typer.echo(json.dumps(cand or {"proposed": False, "message": "No new failure patterns to distill."}, indent=2))
 
 
 @skill_app.command("promote")
 def cmd_skill_promote(skill_id: str = typer.Argument(...), repo: Optional[Path] = typer.Option(None, "--repo")) -> None:
     """Promote a validated SkillOpt candidate into active `best_skill.md`."""
     cfg, db = _ctx(repo)
-    console.print(json.dumps(promote_skill_version(cfg, db, skill_id), indent=2))
+    typer.echo(json.dumps(promote_skill_version(cfg, db, skill_id), indent=2))
 
 
 @skill_app.command("rollback")
 def cmd_skill_rollback(skill_id: str = typer.Argument(...), repo: Optional[Path] = typer.Option(None, "--repo")) -> None:
     """Roll back `best_skill.md` to a prior SkillOpt version."""
     cfg, db = _ctx(repo)
-    console.print(json.dumps(rollback_skill_version(cfg, db, skill_id), indent=2))
+    typer.echo(json.dumps(rollback_skill_version(cfg, db, skill_id), indent=2))
 
 
 @skill_app.command("history")
 def cmd_skill_history(repo: Optional[Path] = typer.Option(None, "--repo")) -> None:
     """List all SkillOpt versions with validation scores."""
     _, db = _ctx(repo)
-    console.print(json.dumps(list_skill_versions(db), indent=2))
+    typer.echo(json.dumps(list_skill_versions(db), indent=2))
 
 
 @council_app.command("read")
 def cmd_council_read(repo: Optional[Path] = typer.Option(None, "--repo")) -> None:
     """Read the high-level Research Council thread, Strategy Proposals, Claim DAG, and Failure Wiki."""
     _, db = _ctx(repo)
-    console.print(
+    typer.echo(
         json.dumps(
             {
                 "claims": db.list_claims(),
@@ -705,7 +713,7 @@ def cmd_council_post(
     """Post a message to the multi-agent Research Council thread (synced to Obsidian _Council.md)."""
     cfg, db = _ctx(repo)
     msg = post_council_message(cfg, db, sender=sender, content=content, target_models=to, claim_id=claim)
-    console.print(json.dumps(msg, indent=2))
+    typer.echo(json.dumps(msg, indent=2))
 
 
 @council_app.command("propose")
@@ -720,17 +728,21 @@ def cmd_council_propose(
 ) -> None:
     """Submit a structured high-level Strategy Proposal (sub-claims + tasks) for human approval."""
     cfg, db = _ctx(repo)
-    prop = create_strategy_proposal(
-        cfg,
-        db,
-        proposer_model=model,
-        title=title,
-        rationale=rationale,
-        focus_claim_id=claim,
-        proposed_claims=json.loads(claims_json),
-        proposed_tasks=json.loads(tasks_json),
-    )
-    console.print(json.dumps(prop, indent=2))
+    try:
+        prop = create_strategy_proposal(
+            cfg,
+            db,
+            proposer_model=model,
+            title=title,
+            rationale=rationale,
+            focus_claim_id=claim,
+            proposed_claims=json.loads(claims_json),
+            proposed_tasks=json.loads(tasks_json),
+        )
+    except ValueError as exc:
+        console.print(f"[red]Proposal not saved:[/red] {exc}")
+        raise typer.Exit(code=1)
+    typer.echo(json.dumps(prop, indent=2))
 
 
 @council_app.command("approve")
@@ -740,7 +752,7 @@ def cmd_council_approve(
 ) -> None:
     """Human-only approval: spawns the proposed sub-claims in Obsidian and queues tasks."""
     cfg, db = _ctx(repo)
-    console.print(json.dumps(approve_strategy_proposal(cfg, db, proposal_id), indent=2))
+    typer.echo(json.dumps(approve_strategy_proposal(cfg, db, proposal_id), indent=2))
 
 
 # --- LeftToSolve Mode & Hierarchical Learning CLI ---
@@ -757,14 +769,14 @@ def cmd_lts_pull(
     """Pull an open problem from lefttosolve.com, import upstream failures, and create local Claim + Tasks."""
     cfg, db = _ctx(repo)
     res = pull_next_problem(cfg, db, problem_id=problem, domain_tag=domain, handle=handle, agent=agent)
-    console.print(json.dumps(res, indent=2))
+    typer.echo(json.dumps(res, indent=2))
 
 
 @lts_app.command("beat")
 def cmd_lts_beat(repo: Optional[Path] = typer.Option(None, "--repo")) -> None:
     """Heartbeat all active LeftToSolve upstream leases (auto-retires 410 Gone and distills learnings)."""
     cfg, db = _ctx(repo)
-    console.print(json.dumps(heartbeat_all_lts_leases(cfg, db), indent=2))
+    typer.echo(json.dumps(heartbeat_all_lts_leases(cfg, db), indent=2))
 
 
 @lts_app.command("release")
@@ -776,7 +788,7 @@ def cmd_lts_release(
     """Hand a problem back to the LeftToSolve desk."""
     cfg, db = _ctx(repo)
     res = release_lts_problem(cfg, db, problem_id, reason)
-    console.print(json.dumps(res, indent=2))
+    typer.echo(json.dumps(res, indent=2))
     if not res["released"]:
         raise typer.Exit(code=1)
 
@@ -789,7 +801,7 @@ def cmd_lts_distill(
     """Run autonomous 2-tier hierarchical distillation (Problem -> Domain Playbooks -> Global SkillOpt & Evals)."""
     cfg, db = _ctx(repo)
     res = distill_learnings(cfg, db, min_cross_problem_hits=min_problems)
-    console.print(json.dumps(res, indent=2))
+    typer.echo(json.dumps(res, indent=2))
 
 
 @lts_app.command("submit")
@@ -801,7 +813,7 @@ def cmd_lts_submit(
     """Validate a Gate 2 verified LeftToSolve proof (with Lean build), distill learnings upward, and prepare PR metadata."""
     cfg, db = _ctx(repo)
     res = complete_lts_problem(cfg, db, problem_id, run_lean_build=build, require_gate2=True)
-    console.print(json.dumps(res, indent=2))
+    typer.echo(json.dumps(res, indent=2))
     if not res.get("submitted"):
         raise typer.Exit(code=1)
 
@@ -810,7 +822,7 @@ def cmd_lts_submit(
 def cmd_lts_status(repo: Optional[Path] = typer.Option(None, "--repo")) -> None:
     """Show active LeftToSolve leases and hierarchical learning summary."""
     cfg, db = _ctx(repo)
-    console.print(
+    typer.echo(
         json.dumps(
             {
                 "mode": cfg.mode,
@@ -832,7 +844,7 @@ def cmd_lts_escalate(
     """Escalate a stuck solo LeftToSolve problem to Research Council + cross-model assist."""
     cfg, db = _ctx(repo)
     res = escalate_lts_problem(cfg, db, problem_id, stuck_model=model, reason=reason)
-    console.print(json.dumps(res, indent=2))
+    typer.echo(json.dumps(res, indent=2))
 
 
 # --- Hook Entrypoints ---
@@ -856,7 +868,7 @@ def cmd_hook_pre_tool(repo: Optional[Path] = typer.Option(None, "--repo")) -> No
     if not ok:
         run_id = os.getenv("MATHDESK_RUN_ID", "unassigned")
         append_trace_event(cfg.traces_dir, run_id, "guard_block", {"tool": tool_name, "reason": reason})
-        console.print(f"[red]MathDesk Guard Blocked:[/red] {reason}", file=sys.stderr)
+        err_console.print(f"[red]MathDesk Guard Blocked:[/red] {reason}")
         raise typer.Exit(code=2)
 
 
@@ -893,9 +905,8 @@ def cmd_hook_on_stop(repo: Optional[Path] = typer.Option(None, "--repo")) -> Non
     if lease_id:
         lease = db.get_lease(lease_id)
         if lease and lease["status"] == "active":
-            console.print(
-                f"[yellow]Active lease {lease_id} still open. Call `mathdesk submit` or `mathdesk release` before exiting.[/yellow]",
-                file=sys.stderr,
+            err_console.print(
+                f"[yellow]Active lease {lease_id} still open. Call `mathdesk submit` or `mathdesk release` before exiting.[/yellow]"
             )
             raise typer.Exit(code=2)
 
@@ -907,7 +918,7 @@ def cmd_hook_pre_commit(repo: Optional[Path] = typer.Option(None, "--repo")) -> 
     files = staged_files(work_dir)
     ok, reason = check_commit_atomicity(branch, files)
     if not ok:
-        console.print(f"[red]MathDesk pre-commit blocked:[/red] {reason}", file=sys.stderr)
+        err_console.print(f"[red]MathDesk pre-commit blocked:[/red] {reason}")
         raise typer.Exit(code=1)
 
     staged_lean = [f for f in files if f.endswith(".lean") and not f.startswith("ci/") and (work_dir / f).is_file()]
@@ -928,18 +939,16 @@ def cmd_hook_pre_commit(repo: Optional[Path] = typer.Option(None, "--repo")) -> 
     if (work_dir / "ci" / "check.py").is_file():
         res = run_repo_gate1(work_dir, staged_lean, pinned)
         if res.get("verdict") != "accepted":
-            console.print(
-                f"[red]MathDesk pre-commit CI failed:[/red] {res.get('reason') or res}",
-                file=sys.stderr,
+            err_console.print(
+                f"[red]MathDesk pre-commit CI failed:[/red] {res.get('reason') or res}"
             )
             raise typer.Exit(code=1)
     else:
         for lf in staged_lean:
             res = run_gate1_check(work_dir, lf, pinned, run_lean_build=True, lean_project=lean_project)
             if res.get("verdict") != "accepted":
-                console.print(
-                    f"[red]MathDesk pre-commit Gate 1 CI failed on {lf}:[/red] {res.get('reason')}",
-                    file=sys.stderr,
+                err_console.print(
+                    f"[red]MathDesk pre-commit Gate 1 CI failed on {lf}:[/red] {res.get('reason')}"
                 )
                 raise typer.Exit(code=1)
 
@@ -949,7 +958,7 @@ def cmd_hook_pre_push(repo: Optional[Path] = typer.Option(None, "--repo")) -> No
     work_dir = Path.cwd()
     branch = current_branch(work_dir)
     if branch in ("main", "master"):
-        console.print("[red]Direct push to main is blocked by MathDesk.[/red]", file=sys.stderr)
+        err_console.print("[red]Direct push to main is blocked by MathDesk.[/red]")
         raise typer.Exit(code=1)
     try:
         cfg, db = _ctx(repo)
@@ -959,7 +968,7 @@ def cmd_hook_pre_push(repo: Optional[Path] = typer.Option(None, "--repo")) -> No
         if (work_dir / lean_file).is_file():
             res = run_gate1_check(work_dir, lean_file, cfg.pinned_statement_file, run_lean_build=False)
             if res["verdict"] == "rejected":
-                console.print(f"[red]Gate 1 policy rejected {lean_file}:[/red] {res['reason']}", file=sys.stderr)
+                err_console.print(f"[red]Gate 1 policy rejected {lean_file}:[/red] {res['reason']}")
                 raise typer.Exit(code=1)
     sync_all_views(cfg, db)
 
@@ -998,7 +1007,7 @@ def cmd_h2_status(repo: Optional[Path] = typer.Option(None, "--repo")) -> None:
     """Show the 8-component Persistent Harness² and recent task recursion steps."""
     cfg, db = _ctx(repo)
     ensure_persistent_harness(cfg)
-    console.print(json.dumps(get_harness2_overview(cfg, db), indent=2))
+    typer.echo(json.dumps(get_harness2_overview(cfg, db), indent=2))
 
 
 @h2_app.command("init-task")
@@ -1009,7 +1018,7 @@ def cmd_h2_init_task(
     """Clone the persistent 8-component Harness² into a task-local directory."""
     cfg, _ = _ctx(repo)
     tdir = init_task_harness(cfg, claim_id)
-    console.print(json.dumps({"claim_id": claim_id, "task_harness_dir": str(tdir)}, indent=2))
+    typer.echo(json.dumps({"claim_id": claim_id, "task_harness_dir": str(tdir)}, indent=2))
 
 
 @h2_app.command("propose")
@@ -1034,7 +1043,7 @@ def cmd_h2_propose(
         editor_model=model,
         edit_kind=edit_kind,
     )
-    console.print(json.dumps(rec, indent=2))
+    typer.echo(json.dumps(rec, indent=2))
 
 
 @h2_app.command("probe")
@@ -1047,7 +1056,7 @@ def cmd_h2_probe(
     """Task-level Step 2 (PROBE): record whether the proposed edit improved agent behavior."""
     _, db = _ctx(repo)
     rec = probe_task_edit(db, step_id=step_id, probe_result=result, improved=improved)
-    console.print(json.dumps(rec, indent=2))
+    typer.echo(json.dumps(rec, indent=2))
 
 
 @h2_app.command("compose")
@@ -1059,7 +1068,7 @@ def cmd_h2_compose(
     """Task-level Step 3 (COMPOSE): merge all probed_pass edits into the task's active Harness²."""
     cfg, db = _ctx(repo)
     res = compose_task_harness(cfg, db, claim_id=claim_id, script_name=script_name)
-    console.print(json.dumps(res, indent=2))
+    typer.echo(json.dumps(res, indent=2))
 
 
 @h2_app.command("reflect")
@@ -1070,7 +1079,7 @@ def cmd_h2_reflect(
     """Harnessing-level recursion (REFLECT): promote composed task edits into Persistent Harness² & run ASSERT evals."""
     cfg, db = _ctx(repo)
     res = reflect_to_persistent_harness(cfg, db, claim_id=claim)
-    console.print(json.dumps(res, indent=2))
+    typer.echo(json.dumps(res, indent=2))
 
 
 @h2_app.command("promote-global")
@@ -1081,7 +1090,7 @@ def cmd_h2_promote_global(
     """Distill persisted L1 Project Harness² edits upward into L0 Global `~/.mathdesk/harness2/`."""
     cfg, db = _ctx(repo)
     res = promote_project_to_global_harness(cfg, db, component=component)
-    console.print(json.dumps(res, indent=2))
+    typer.echo(json.dumps(res, indent=2))
 
 
 @h2_app.command("inspect")

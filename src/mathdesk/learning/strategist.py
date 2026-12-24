@@ -108,6 +108,12 @@ def create_strategy_proposal(
 ) -> dict[str, Any]:
     """Record a high-level Strategist proposal enforcing WIP cap and auto-queuing cross-model Red-Team critique."""
     proposed_claims = proposed_claims or []
+    focus_exists = bool(focus_claim_id) and db.get_claim(focus_claim_id) is not None
+    if focus_claim_id and not focus_exists and focus_claim_id not in {c.get("id") for c in proposed_claims}:
+        raise ValueError(
+            f"Unknown focus claim: {focus_claim_id}. Create it with `mathdesk claim add` "
+            "or include it in the proposed claims."
+        )
     # Enforce WIP / Branching Cap so no Strategist can explode the DAG into unbounded tangents
     if focus_claim_id and proposed_claims:
         existing_open_kids = [
@@ -149,7 +155,15 @@ def create_strategy_proposal(
         row = conn.execute("SELECT * FROM strategy_proposals WHERE id = ?", (pid,)).fetchone()
 
     if auto_queue_red_team:
-        queue_red_team_critic(config, db, pid, proposer_family=fam, focus_claim_id=focus_claim_id, title=title)
+        # A focus claim that is itself proposed does not exist until the human approves.
+        queue_red_team_critic(
+            config,
+            db,
+            pid,
+            proposer_family=fam,
+            focus_claim_id=focus_claim_id if focus_exists else None,
+            title=title,
+        )
     render_council_note(config, db)
     return _decode_proposal(row)
 

@@ -2,12 +2,16 @@
 
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
 from mathdesk.hooks.tracer import load_trace
 from mathdesk.models import Role
+
+# Lean/CI tools, `mathdesk verify`, and repo-local gate scripts such as local-verify.sh or lemma-check.sh.
+REPRODUCTION_RE = re.compile(r"check\.py|lake|lean|pytest|mathdesk\s+verify|[\w-]*(?:verify|check)[\w-]*\.(?:sh|py)\b")
 
 
 @dataclass
@@ -54,12 +58,19 @@ def audit_run_trace(traces_dir: Path, run_id: str, role: str) -> list[TraceViola
                     message="Reviewer trace lacks a recorded blind_submitted event.",
                 )
             )
-        repro_seen = any(
-            e.get("event") == "tool_use"
-            and any(k in str(e.get("command", "")) for k in ("check.py", "lake", "lean", "pytest"))
-            for e in events
-        )
-        if not repro_seen:
+        tool_events = [e for e in events if e.get("event") == "tool_use"]
+        if not tool_events:
+            violations.append(
+                TraceViolation(
+                    code="no_tool_telemetry",
+                    severity="nit",
+                    message=(
+                        "No tool use was recorded for this run, so local reproduction cannot be confirmed. "
+                        "The PostToolUse hook files it under this run only when MATHDESK_RUN_ID is set to the run ID."
+                    ),
+                )
+            )
+        elif not any(REPRODUCTION_RE.search(str(e.get("command", ""))) for e in tool_events):
             violations.append(
                 TraceViolation(
                     code="no_local_reproduction",
