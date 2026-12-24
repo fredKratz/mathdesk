@@ -1,6 +1,6 @@
 # MathDesk — A Local-First, Learnable Harness for AI-Driven Math Research
 
-> **Status:** Design Blueprint (v0.2)  
+> **Status:** Design Blueprint (v0.3, adds the Harness² build in §6.4)  
 > **Stack:** Python (`uv`, `typer`, `mcp` (2.x MCPServer), `fastapi`, `pydantic`, `sqlite3`, `pytest`)  
 > **Mode:** Agent-pull (Claude, GPT/Codex, Gemini via MCP + CLI + `join.txt`)  
 > **Scope:** Lives inside each research project (Obsidian project folder + linked Git/Lean repo + local live dashboard)
@@ -235,6 +235,54 @@ Evals are **learned as you go**—every real failure or review catch becomes a p
 - **Gate:** A harness patch can only be promoted if **100% of existing evals pass** and the new eval fails on the old harness / passes on the new harness.
 - **Prune (Freehand principle):** `mathdesk harness audit` flags skills or prompt rules that haven't triggered or improved outcomes over the last $N$ runs, letting you delete bloat as GPT, Claude, and Gemini get stronger.
 
+### 6.4 Harness² (built)
+
+Harness² (`learning/harness2.py`, after Google Research's Harness², arXiv:2610.14224) lets agents improve their own instructions while the model stays fixed. It works alongside the `harness/` directory in §6.1, which still holds `join.txt`, the learned skills and the `evolve` patches.
+
+**Eight components.** Each is a plain file that agents can read and edit through the desk:
+
+| Component | File | Holds |
+|---|---|---|
+| `system_prompt` | `system_prompt.md` | Research identity and protocol |
+| `guardrails` | `guardrails.md` | Verification and scope rules |
+| `memory` | `memory.md` | Facts worth keeping across tasks |
+| `skills` | `skills.md` | Proof and Lean workflows |
+| `tool_guidance` | `tool_guidance.md` | When and how to use Lean and the CLI |
+| `scripts` | `scripts/` | Helper scripts |
+| `subagents` | `subagents.md` | Role handoffs and delegation |
+| `plugins` | `plugins.toml` | Hook and trace settings |
+
+**Three layers.** `bootstrap` returns the task layer if the claim has one, otherwise the project layer.
+
+| Layer | Location | Scope |
+|---|---|---|
+| L0 global | `~/.mathdesk/harness2/` (or `$MATHDESK_HUB_DIR`) | All projects |
+| L1 project | `.mathdesk/harness2/` | One project |
+| L2 task | `.mathdesk/problems/<claim>/harness2/` | One claim |
+
+The task layer is copied from the project layer when it is first used. Later project changes do not reach it. The global layer is not merged into projects: agents see it on the dashboard, not in `bootstrap`.
+
+**Two loops.** Every step is a row in the `harness2_steps` table.
+
+```mermaid
+flowchart LR
+    PR["Propose<br/>one component edit"] --> PB{"Probe:<br/>did it help?"}
+    PB -->|no| DI["Discarded"]
+    PB -->|yes| CO["Compose<br/>into the task layer (L2)"]
+    CO --> RE["Reflect<br/>into the project layer (L1)"]
+    RE --> GL["Promote<br/>to the global layer (L0)"]
+```
+
+1. **Task loop:** `h2 propose`, `h2 probe`, `h2 compose`. Only edits whose probe passed are composed.
+2. **Harness loop:** `h2 reflect` appends composed edits to the project layer, and `h2 promote-global` appends those to the global layer. Both then run the eval suite.
+
+The first four steps are also MCP tools (`h2_propose`, `h2_probe`, `h2_compose`, `h2_reflect`), as is `h2_get_harness`. Promotion to the global layer is available only in the CLI and dashboard.
+
+**Current limits**
+- Probe results are reported by the agent. The desk does not run the probe.
+- `reflect` and `promote-global` write their edits before the evals run. A failed eval is reported as `eval_passed: false`, but the edits stay.
+- `reflect` appends a composed script to `scripts/README.md`, not to its own file.
+
 ---
 
 ## 7. Multi-Model Coordination Protocol (GPT + Claude + Gemini)
@@ -293,9 +341,16 @@ Agentic Math/
       tracer.py                  # PostToolUse structured JSONL trace collector
     learning/
       auditor.py                 # AgentRx trace structural auditor
-      patterns.py                # ActiveSaddler failure-pattern clustering & metrics
       evals.py                   # ASSERT-style eval runner & candidate promoter
       evolve.py                  # Self-HPO H-step patch verifier & Freehand pruner
+      harness2.py                # Harness²: 8 components, 3 layers, propose/probe/compose/reflect
+      hierarchy.py               # Problem -> domain -> global distillation of learnings
+      router.py                  # Learned role routing and takeover of stalled work
+      skillopt.py                # Bounded, versioned edits to best_skill.md
+      strategist.py              # Research Council and strategy proposals
+    bridges/
+      lefttosolve.py             # LeftToSolve problems: pull, heartbeat, submit, escalate
+    hub.py                       # Cross-project registry and L0 global harness (~/.mathdesk/)
     writing/
       compiler.py                # Topological proof-writing / exposition & LaTeX compiler
   templates/                     # Templates copied by `mathdesk init` (Obsidian notes, CI, hooks, join.txt, roles)
