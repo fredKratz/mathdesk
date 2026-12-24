@@ -13,6 +13,7 @@ from mcp.server.mcpserver.exceptions import ToolError
 from mathdesk.bridges.lefttosolve import escalate_lts_problem, maybe_auto_escalate_stuck
 from mathdesk.config import load_config
 from mathdesk.db import AtomicityError, DeskDB
+from mathdesk.gate import gated_author_submit, gated_review_verdict
 from mathdesk.hooks.guard import check_obsidian_updated
 from mathdesk.hooks.tracer import append_trace_event
 from mathdesk.learning.auditor import audit_summary
@@ -232,15 +233,20 @@ def build_mcp_server(repo_root: Path | None = None) -> MCPServer:
         summary: str,
         axioms: list[str] | None = None,
     ) -> dict[str, Any]:
-        """Submit completed author work after verifying Obsidian was updated; auto-queues Gate 2 review."""
+        """Submit completed work. Runs Gate 1 on an author's Lean claim, refuses it on failure, and queues Gate 2 review.
+
+        The axioms recorded are the gate's. `axioms` is only compared with them. The gate can take minutes.
+        """
         ok, reason = check_obsidian_updated(cfg, db, lease_id)
         if not ok:
             return {"submitted": False, "error": reason}
-        res = db.submit_author_outcome(
+        res = gated_author_submit(
+            cfg,
+            db,
             lease_id=lease_id,
             commit_sha=commit_sha,
             summary=summary,
-            axioms=axioms or [],
+            claimed_axioms=axioms,
         )
         if res["claim_id"]:
             sync_claim_note_from_db(cfg, db, res["claim_id"])
@@ -265,9 +271,14 @@ def build_mcp_server(repo_root: Path | None = None) -> MCPServer:
         findings: list[dict[str, str]] | None = None,
         reproduced_commands: str = "",
     ) -> dict[str, Any]:
-        """Phase 2 of Gate 2 sealed review: record verdict, write Obsidian review note, run AgentRx audit."""
+        """Phase 2 of Gate 2 sealed review: record verdict, write Obsidian review note, run AgentRx audit.
+
+        A passing verdict on a Lean claim re-runs Gate 1 and is refused if the file changed since submission.
+        """
         lease = db.get_lease(lease_id)
-        res = db.submit_review_verdict(
+        res = gated_review_verdict(
+            cfg,
+            db,
             lease_id=lease_id,
             verdict=verdict,
             findings=findings,

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import tomllib
 from pathlib import Path
 from typing import Literal
@@ -19,6 +20,10 @@ class ProjectConfig(BaseModel):
     verifier_mode: Literal["lean4", "python-only", "custom"] = "lean4"
     lean_files: list[str] = Field(default_factory=list)
     pinned_statement_file: str = "ci/statement.txt"
+    # Gate 1 for one claim, e.g. "python3 ci/check.py --lane {lane}". Empty uses the built-in gate.
+    gate_command: str = ""
+    # Staging a file under these paths runs ci/test.py in the commit hook.
+    gate_paths: list[str] = Field(default_factory=lambda: ["ci/"])
     models: list[str] = Field(default_factory=lambda: ["claude", "gpt", "gemini"])
     strict_cross_model_review: bool = True
     allow_subagent_review: bool = True
@@ -78,6 +83,8 @@ class ProjectConfig(BaseModel):
             f'verifier_mode = "{self.verifier_mode}"\n'
             f"lean_files = [{lean_list}]\n"
             f'pinned_statement_file = "{self.pinned_statement_file}"\n'
+            f"gate_command = {json.dumps(self.gate_command)}\n"
+            f"gate_paths = {json.dumps(self.gate_paths)}\n"
             f"models = [{models_list}]\n"
             f"strict_cross_model_review = {'true' if self.strict_cross_model_review else 'false'}\n"
             f"allow_subagent_review = {'true' if self.allow_subagent_review else 'false'}\n"

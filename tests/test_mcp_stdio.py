@@ -31,7 +31,11 @@ def _desk(tmp_path: Path) -> tuple[ProjectConfig, DeskDB]:
         vault_project_dir=tmp_path / "vault" / "Stdio Demo",
         lean_files=["Demo.lean"],
     )
+    # Stand-in gate, so this test does not need Lean.
+    (repo / "gate.py").write_text("import json; print(json.dumps({'verdict': 'accepted', 'axioms': []}))", encoding="utf-8")
     cfg = load_config(repo)
+    cfg.gate_command = f'"{sys.executable}" gate.py'
+    cfg.save()
     return cfg, DeskDB(cfg.db_path)
 
 

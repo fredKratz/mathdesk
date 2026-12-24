@@ -45,8 +45,7 @@ mathdesk bootstrap --model claude-opus-5-5 --harness claude-code --session autho
 mathdesk intent "Trying induction on n" --model claude-opus-5-5 --session author-1 --claim C01
 mathdesk heartbeat L-1234abcd
 
-# 3. The author fills in the claim note in Obsidian, runs Gate 1, and submits
-mathdesk verify
+# 3. The author fills in the claim note in Obsidian and submits, which runs Gate 1
 mathdesk submit L-1234abcd --summary "Proved by induction" --commit <sha>
 
 # 4. A reviewer from another model family leases the review that was queued
@@ -63,6 +62,8 @@ mathdesk signoff C01
 A **claim** is one mathematical statement. It has a database record and a note in the vault under `claims/`. Its status moves through `open`, `in_progress`, `gate1_pass`, `gate2_pass` and `signed_off`. When the desk sees that the Lean source of a reviewed claim has changed, it marks the claim `stale` and removes the sign-off. The Git post-merge hook makes that check.
 
 A **task** is a piece of work for one role, usually on a claim. Run `claim add` before `task add`: a task for an unknown claim is refused with exit code 1, and nothing is created.
+
+`mathdesk claim set-lean <claim> <file.lean>` records the Lean file of a claim that has not been submitted yet.
 
 `mathdesk task spawn <lease> <role> "<title>"` lets an agent queue a prerequisite for someone else.
 
@@ -106,12 +107,32 @@ Failures appear in `_Failures.md` in the vault and are given to the next agent t
 
 ### Gate 1: machine check
 
-`mathdesk verify` runs your repo's `ci/check.py`, then `ci/test.py` if there is one. Without `ci/check.py` it uses a built-in check (forbidden tokens plus a Lean build) on the `lean_files` listed in `.mathdesk/config.toml`.
+Gate 1 runs by itself at three points, and refuses the action if it fails:
 
-Two things to know:
+| When | What is checked |
+| --- | --- |
+| An author runs `submit` | the claim's Lean file |
+| A reviewer passes a Lean claim | the same file, which must not have changed since the author submitted it |
+| `git commit` | staged Lean files; `ci/test.py` also runs if gate files are staged |
 
-- With no `ci/check.py` and an empty `lean_files`, `verify` checks nothing and still reports `accepted`.
-- `submit` does not run Gate 1. It marks the claim `gate1_pass` on the author's word, so run `verify` first. The Git pre-commit hook does run a check when Lean files are staged.
+The desk records the axioms the gate reports and the file's SHA-256. `--axioms` on `submit` is only compared with the gate's list. A refused submission changes nothing: you keep the lease, and the gate's output is saved in `.mathdesk/traces/gate-*.log`.
+
+Set the gate for one claim in `.mathdesk/config.toml`:
+
+```toml
+gate_command = "python3 ci/check.py --lane {lane}"   # also {file}
+gate_paths = ["ci/"]                                 # staging these runs ci/test.py
+```
+
+`{lane}` is the claim ID and `{file}` its Lean file. The command must exit 0, and its last line must be JSON such as `{"verdict": "accepted", "axioms": ["propext"]}`. Anything else is a rejection, and so is any axiom other than `propext`, `Classical.choice` and `Quot.sound`.
+
+Without `gate_command`, a built-in gate rejects forbidden tokens, compiles the file and reads the axioms of the claim's theorems from Lean.
+
+The claim must name its Lean file. If it doesn't, run `mathdesk claim set-lean C01 Demo.lean --decls demo_sat`. A claim whose file is not a `.lean` file, such as a CI script, skips Gate 1. It is still queued for review but is never marked `gate1_pass`.
+
+`mathdesk verify` checks the whole repo by hand. It runs `ci/check.py`, then `ci/test.py`. Without `ci/check.py` it checks the `lean_files` in the config, and it fails if there are none.
+
+If your repo has `ci/check.py`, the commit hook calls it with `--staged`, so the script should support that flag.
 
 ### Gate 2: independent review
 

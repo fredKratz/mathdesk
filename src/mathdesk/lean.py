@@ -205,8 +205,17 @@ def check_environment(repo_root: Path, vault_path: Path | None = None) -> dict[s
     return {"lean_ready": lean_ready, "checks": checks}
 
 
-def run_repo_gate1(repo_root: Path, lean_files: list[str], pinned_statement_file: str = "ci/statement.txt") -> dict[str, Any]:
-    """Run the repo's own `ci/check.py` + `ci/test.py` if present; otherwise fall back to built-in Gate 1."""
+def run_repo_gate1(
+    repo_root: Path,
+    lean_files: list[str],
+    pinned_statement_file: str = "ci/statement.txt",
+    *,
+    staged: bool = False,
+) -> dict[str, Any]:
+    """Run the repo's own `ci/check.py` + `ci/test.py` if present; otherwise fall back to built-in Gate 1.
+
+    With `staged`, ci/check.py gets `--staged` and ci/test.py is left to the caller.
+    """
     env = os.environ.copy()
     elan_dir = str(Path.home() / ".elan" / "bin")
     if elan_dir not in env.get("PATH", ""):
@@ -215,13 +224,16 @@ def run_repo_gate1(repo_root: Path, lean_files: list[str], pinned_statement_file
     check_py = repo_root / "ci" / "check.py"
     test_py = repo_root / "ci" / "test.py"
     if check_py.is_file():
-        res = subprocess.run([sys.executable, str(check_py)], cwd=repo_root, env=env, capture_output=True, text=True, check=False)
+        res = subprocess.run([sys.executable, str(check_py), *(["--staged"] if staged else [])], cwd=repo_root, env=env, capture_output=True, text=True, check=False)
         parsed: dict[str, Any] = {"verdict": "accepted" if res.returncode == 0 else "rejected", "stdout": res.stdout.strip(), "stderr": res.stderr.strip()}
         try:
             parsed.update(json.loads(res.stdout.strip().splitlines()[-1]))
         except Exception:
             pass
-        if res.returncode == 0 and test_py.is_file():
+        # The script's JSON can turn a pass into a rejection, never the reverse.
+        if res.returncode != 0:
+            parsed["verdict"] = "rejected"
+        if parsed["verdict"] == "accepted" and test_py.is_file() and not staged:
             tres = subprocess.run([sys.executable, str(test_py)], cwd=repo_root, env=env, capture_output=True, text=True, check=False)
             parsed["negative_controls_passed"] = tres.returncode == 0
             if tres.returncode != 0:
@@ -230,6 +242,12 @@ def run_repo_gate1(repo_root: Path, lean_files: list[str], pinned_statement_file
         return parsed
 
     results = [run_gate1_check(repo_root, lf, pinned_statement_file, run_lean_build=True) for lf in lean_files]
-    ok = all(r["verdict"] == "accepted" for r in results) if results else True
+    if not results:
+        return {
+            "verdict": "rejected",
+            "reason": "nothing was checked: there is no ci/check.py, and lean_files in .mathdesk/config.toml is empty",
+            "files": [],
+        }
+    ok = all(r["verdict"] == "accepted" for r in results)
     return {"verdict": "accepted" if ok else "rejected", "files": results}
 
