@@ -88,7 +88,7 @@ This project is coordinated by MathDesk (agent-pull across GPT, Claude, and Gemi
    - Always update your leased Obsidian claim/experiment note before submitting.
 
 4. GATE 2 SEALED BLIND REVIEW:
-   - Reviewers must come from a different model family than the author.
+   - The reviewer must not be the agent that did the work. The same model or model family is fine: use a fresh subagent with its own `--session` ID.
    - Call `mathdesk submit-blind <lease_id> ...` BEFORE reading the vault's intended claim.
    - Then call `mathdesk submit-verdict <lease_id> ...` with local reproduction evidence.
 
@@ -109,7 +109,7 @@ Read `.mathdesk/harness/join.txt` first. All agents (Claude, GPT/Codex, Gemini) 
 
 - **Obsidian Vault:** `{config.vault_project_dir}`
 - **Live Dashboard:** `http://127.0.0.1:{config.dashboard_port}` (`mathdesk serve`)
-- **Three Gates:** Gate 1 (CI + kernel) → Gate 2 (cross-model sealed blind review) → Gate 3 (human sign-off only).
+- **Three Gates:** Gate 1 (CI + kernel) → Gate 2 (sealed blind review by a different agent) → Gate 3 (human sign-off only).
 """,
         )
         created.append(agents_md)

@@ -278,7 +278,7 @@ class DeskDB:
     def __init__(
         self,
         db_path: Path,
-        strict_cross_model: bool = True,
+        strict_cross_model: bool = False,
         lease_ttl_minutes: int = 30,
         review_backpressure_limit: int = 3,
         enforce_subagent_swarm: bool = True,
@@ -1287,20 +1287,115 @@ class DeskDB:
             }
 
     def latest_author_submission(self, claim_id: str) -> dict[str, Any] | None:
-        """Details of the newest author submission on a claim, or None if no author has submitted."""
+        """Newest author submission on a claim: its details, ID and commit. None if no author has submitted.
+
+        If the submission was gated afterwards, `gate` is that later record.
+        """
         conn = self._connect()
         try:
             row = conn.execute(
                 """
-                SELECT details_json FROM provenance
+                SELECT id, commit_sha, details_json FROM provenance
                 WHERE claim_id = ? AND action = 'author_submit' AND role = 'author'
                 ORDER BY id DESC LIMIT 1
                 """,
                 (claim_id,),
             ).fetchone()
-            return json.loads(row["details_json"] or "{}") if row else None
+            if not row:
+                return None
+            details = json.loads(row["details_json"] or "{}")
+            for later in conn.execute(
+                "SELECT details_json FROM provenance WHERE claim_id = ? AND action = 'gate_record' ORDER BY id",
+                (claim_id,),
+            ):
+                record = json.loads(later["details_json"])
+                if record["submission_id"] == row["id"]:
+                    details["gate"] = record["gate"]
+            return {**details, "id": row["id"], "commit_sha": row["commit_sha"]}
         finally:
             conn.close()
+
+    @staticmethod
+    def _audit(conn: sqlite3.Connection, claim_id: str, action: str, by: str, commit: str, details: dict[str, Any]) -> None:
+        """Provenance row for a change made outside any lease."""
+        conn.execute(
+            """
+            INSERT INTO provenance (
+                claim_id, action, role, model_id, model_family, agent_harness, session_id,
+                commit_sha, details_json, created_at
+            ) VALUES (?, ?, 'maintenance', ?, '', 'cli', '', ?, ?, ?)
+            """,
+            (claim_id, action, by, commit, json.dumps({**details, "by": by}), iso()),
+        )
+
+    def record_gate(self, claim_id: str, *, submission_id: int, gate: dict[str, Any], by: str) -> str:
+        """Attach an accepted gate run to an earlier submission. Returns the claim's status."""
+        if gate["verdict"] != "accepted":
+            raise ValueError("Only an accepted gate run can be recorded.")
+        with self.transaction() as conn:
+            claim = conn.execute("SELECT * FROM claims WHERE id = ?", (claim_id,)).fetchone()
+            before = {k: claim[k] for k in ("status", "commit_sha", "axioms_json")}
+            self._audit(
+                conn, claim_id, "gate_record", by, gate["commit"],
+                {"submission_id": submission_id, "gate": gate, "from": before},
+            )  # fmt: skip
+            # A reviewed claim, or one being worked on again, keeps its status.
+            if claim["status"] not in (ClaimStatus.OPEN, ClaimStatus.GATE1_PASS):
+                return str(claim["status"])
+            conn.execute(
+                "UPDATE claims SET status = 'gate1_pass', commit_sha = ?, axioms_json = ?, updated_at = ? WHERE id = ?",
+                (gate["commit"], json.dumps(gate["axioms"]), iso(), claim_id),
+            )
+            return str(ClaimStatus.GATE1_PASS)
+
+    def set_claim_status(self, claim_id: str, status: str, *, reason: str, by: str) -> dict[str, Any]:
+        """Correct a wrong status, with an audit record. It can restore a review's result but never grant one."""
+        if not reason.strip() or not by.strip():
+            raise ValueError("A reason and a name are required.")
+        with self.transaction() as conn:
+            claim = conn.execute("SELECT * FROM claims WHERE id = ?", (claim_id,)).fetchone()
+            if not claim:
+                raise ValueError(f"Unknown claim: {claim_id}")
+            if claim["status"] == ClaimStatus.SIGNED_OFF or claim["human_signoff"]:
+                raise ValueError(f"{claim_id} is signed off by a human, so its status cannot be changed here.")
+            commit, axioms, evidence = "", "[]", ""
+            if status == ClaimStatus.GATE2_PASS:
+                review = conn.execute(
+                    """
+                    SELECT r.* FROM reviews r LEFT JOIN tasks t ON t.id = r.task_id
+                    WHERE r.claim_id = ? AND r.verdict != 'inconclusive' AND COALESCE(t.title, '') NOT LIKE ?
+                    ORDER BY r.created_at DESC LIMIT 1
+                    """,
+                    (claim_id, f"%{TRANSLATION_CHECK_LABEL}%"),
+                ).fetchone()
+                if not review or review["verdict"] not in (Verdict.PASS, Verdict.PASS_WITH_FINDINGS):
+                    raise ValueError(f"{claim_id} has no passing review as its latest result.")
+                if not review["commit_sha"]:
+                    raise ValueError(f"Review {review['id']} names no commit.")
+                newer = conn.execute(
+                    """
+                    SELECT 1 FROM provenance WHERE claim_id = ? AND action = 'author_submit'
+                    AND role = 'author' AND created_at > ?
+                    """,
+                    (claim_id, review["created_at"]),
+                ).fetchone()
+                if newer:
+                    raise ValueError(f"The author submitted again after review {review['id']}, so it needs a new review.")
+                commit, axioms, evidence = review["commit_sha"], claim["axioms_json"], review["id"]
+            elif status not in (ClaimStatus.OPEN, ClaimStatus.EXPLORATORY, ClaimStatus.STALE):
+                raise ValueError(
+                    f"{status} cannot be set by hand. `mathdesk claim gate` gives gate1_pass, and only a human signs off."
+                )
+            before = {k: claim[k] for k in ("status", "commit_sha", "axioms_json")}
+            self._audit(
+                conn, claim_id, "status_change", by, commit,
+                {"from": before, "to": status, "reason": reason.strip(), "review": evidence},
+            )  # fmt: skip
+            conn.execute(
+                "UPDATE claims SET status = ?, commit_sha = ?, axioms_json = ?, updated_at = ? WHERE id = ?",
+                (status, commit, axioms, iso(), claim_id),
+            )
+        return {"claim_id": claim_id, "from": before["status"], "to": status, "commit_sha": commit, "review": evidence}
 
     def submit_blind_reconstruction(self, lease_id: str, reconstruction: str) -> dict[str, Any]:
         """Phase 1 of Gate 2: record blind reconstruction before revealing vault intent."""
