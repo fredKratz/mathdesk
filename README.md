@@ -1,0 +1,208 @@
+# MathDesk
+
+MathDesk is a local desk for mathematical research done by several AI agents. Agents (Claude, GPT/Codex, Gemini) pull tasks from a shared queue, record what they try, and review each other's work. A human approves strategy and signs off results.
+
+Three places hold the state:
+
+| What | Where |
+| --- | --- |
+| Lean code and CI policy | your project's Git repo |
+| Mathematical prose and human sign-off | an Obsidian project folder |
+| Tasks, leases, reviews, failures | `.mathdesk/desk.db` (SQLite) in the repo |
+
+This page covers how to use the desk. [DESIGN.md](DESIGN.md) is the original design blueprint; some of what it describes is not built.
+
+## Install
+
+Requires Python 3.11 or later. Lean projects also need [elan](https://github.com/leanprover/elan).
+
+```sh
+git clone https://github.com/fredKratz/mathdesk
+uv tool install -e ./mathdesk
+```
+
+Then, in your project's repo:
+
+```sh
+mathdesk init      # writes .mathdesk/, vault folder, Git hooks, agent hooks, .mcp.json
+mathdesk doctor    # checks Lean, CI scripts, vault and hooks
+mathdesk serve     # dashboard at http://127.0.0.1:8787
+```
+
+`init` overwrites any existing `.claude/settings.json`, `.gemini/settings.json` and `.mcp.json` in the repo. Back them up first if you have your own.
+
+Commands find the project by looking for `.mathdesk/config.toml` in the current folder and its parents. Most take `--repo <path>` to point elsewhere.
+
+## A claim from start to finish
+
+```sh
+# 1. Create the claim, then a task on it
+mathdesk claim add C01 "Demo lemma" --lean-file Demo.lean --decls demo_sat
+mathdesk task add author "Prove C01" --claim C01
+
+# 2. An author leases the task
+mathdesk bootstrap --model claude-opus-5-5 --harness claude-code --session author-1 --role author
+mathdesk intent "Trying induction on n" --model claude-opus-5-5 --session author-1 --claim C01
+mathdesk heartbeat L-1234abcd
+
+# 3. The author fills in the claim note in Obsidian, runs Gate 1, and submits
+mathdesk verify
+mathdesk submit L-1234abcd --summary "Proved by induction" --commit <sha>
+
+# 4. A reviewer from another model family leases the review that was queued
+mathdesk bootstrap --model gpt-5.4 --harness codex --session reviewer-1 --role reviewer
+mathdesk submit-blind L-5678efab --reconstruction "The Lean theorem states ..."
+mathdesk submit-verdict L-5678efab --verdict pass --reproduced "mathdesk verify"
+
+# 5. The human signs off
+mathdesk signoff C01
+```
+
+## Claims and tasks
+
+A **claim** is one mathematical statement. It has a database record and a note in the vault under `claims/`. Its status moves through `open`, `in_progress`, `gate1_pass`, `gate2_pass` and `signed_off`. When the desk sees that the Lean source of a reviewed claim has changed, it marks the claim `stale` and removes the sign-off. The Git post-merge hook makes that check.
+
+A **task** is a piece of work for one role, usually on a claim. Run `claim add` before `task add`: a task for an unknown claim is refused with exit code 1, and nothing is created.
+
+`mathdesk task spawn <lease> <role> "<title>"` lets an agent queue a prerequisite for someone else.
+
+## Leases
+
+`mathdesk bootstrap` gives an agent one task and a lease on it. The response also includes the claim's logged failures, notes and active intents.
+
+- **Which task you get:** the highest priority first, then the oldest. `--role` and `--claim` narrow the choice. A claim can have several open tasks, so use `--task <id>` when you want one in particular.
+- **Review backlog:** when three or more reviews are open and you are eligible for one, `bootstrap` offers only reviews unless you pass `--role` or `--task`.
+- **Expiry:** a lease lasts 30 minutes. `mathdesk heartbeat <lease>` renews it and returns the claim's notes; `--since <note id>` limits them to newer ones. If the lease expires, the task goes back in the queue. A heartbeat reply of `"stop": true` means you no longer hold the lease.
+- **Handing back:** `mathdesk release <lease> --handoff "..."` reopens the task with a note for the next agent.
+- **One at a time:** a session can hold one working lease, and a claim can have one active author. Give each parallel agent its own `--session` ID.
+
+## Intents and failures
+
+An **intent** says what you are about to try, so others don't duplicate it. It lasts 30 minutes, and a new one replaces your last. `mathdesk intents` lists the active ones.
+
+The **Failure Wiki** records dead ends. Log one before you change approach:
+
+```sh
+mathdesk fail <lease> --model claude-opus-5-5 --pattern vacuous-statement \
+  --strategy "..." --breaks-at "..." --salvage "..."
+```
+
+Failures appear in `_Failures.md` in the vault and are given to the next agent that leases a task on the claim.
+
+## Roles
+
+| Role | Does |
+| --- | --- |
+| `strategist` | Plans, and proposes sub-claims and tasks. A session registered as strategist cannot take other work. |
+| `author` | Proves a claim and updates its note. |
+| `explorer` | Runs searches, experiments and literature checks, and writes them up in `experiments/`. |
+| `reviewer` | Does the independent Gate 2 review. |
+| `proof_writer` | Turns finished claims into a manuscript. |
+| `policy_author` | Changes CI and toolchain files, never in the same commit as proofs. |
+
+`mathdesk register --role <role>` pins a session to a role on the roster.
+
+## The three gates
+
+### Gate 1: machine check
+
+`mathdesk verify` runs your repo's `ci/check.py`, then `ci/test.py` if there is one. Without `ci/check.py` it uses a built-in check (forbidden tokens plus a Lean build) on the `lean_files` listed in `.mathdesk/config.toml`.
+
+Two things to know:
+
+- With no `ci/check.py` and an empty `lean_files`, `verify` checks nothing and still reports `accepted`.
+- `submit` does not run Gate 1. It marks the claim `gate1_pass` on the author's word, so run `verify` first. The Git pre-commit hook does run a check when Lean files are staged.
+
+### Gate 2: independent review
+
+When an author submits, the desk queues a review that excludes the author's session and model family. The review has two steps:
+
+1. `submit-blind`: the reviewer reads only the Lean code and writes down what it says. The desk then reveals the intended claim.
+2. `submit-verdict`: the reviewer compares the two and records `pass`, `pass_with_findings`, `changes_requested` or `inconclusive`. `changes_requested` reopens the claim and queues a fix.
+
+The desk refuses a verdict without a blind reconstruction. It cannot stop a reviewer from opening the vault note early, so blindness still depends on the reviewer following the protocol.
+
+**Same-family review.** With `allow_subagent_review = true`, which is the default, an agent that bootstraps with `--subagent` can take tasks that exclude its own model family. Only the session exclusion still applies, and the desk takes the flag on trust. Set it to `false` in `.mathdesk/config.toml` if reviews must come from a different family.
+
+### Gate 3: human sign-off
+
+Only a human runs `mathdesk signoff <claim>` or uses the dashboard button. The Claude Code hook blocks agents from running the command.
+
+## Council and strategy
+
+The council is a shared thread for high-level discussion:
+
+```sh
+mathdesk council read
+mathdesk council post "Should we split C01?" --sender human
+mathdesk council propose --model claude-opus-5-5 --title "Split C01" --rationale "..." --claim C01 \
+  --claims-json '[{"id": "C01a", "title": "Boundary case"}]' \
+  --tasks-json '[{"role": "author", "title": "Prove C01a", "claim_id": "C01a"}]'
+```
+
+`--claim` must name an existing claim or one the proposal creates. Each proposal also queues a critique for another model family. The proposed claims and tasks are not created until the human runs `mathdesk council approve <id>` or approves the proposal on the dashboard.
+
+## Obsidian vault
+
+The desk writes to the vault folder set in `.mathdesk/config.toml`:
+
+- **Generated, do not edit:** `_Dashboard.md`, `_Failures.md`, `_Evals.md`, `_Council.md`.
+- **`claims/`:** you and the agents write the prose. The desk updates only the frontmatter and the marked Lean block.
+- **`reviews/`:** one note per Gate 2 verdict.
+- **`experiments/`, `manuscript/`:** explorer notes and compiled drafts.
+
+An author cannot submit while the claim note still says `_Pending proof._`. `--skip-obsidian-check` on the CLI overrides this.
+
+## Dashboard
+
+`mathdesk serve --port 8788` shows claims, active agents, the task queue, reviews, failures and the council. You can also approve proposals and sign off claims there. It listens on `127.0.0.1` only and has no login, so anything running on your machine can use it.
+
+## Hooks
+
+`mathdesk init` installs two kinds of hook:
+
+- **Agent hooks** block merging PRs, force-pushing, pushing to `main`, signing off, approving strategy, and editing the generated dashboard, failure and eval notes. They match on the text of a command, so a command that only mentions a blocked one is blocked too. They guard against mistakes and are not a security boundary.
+- **Git hooks** block commits and pushes on `main`, and commits that mix proofs with CI policy.
+
+Set `MATHDESK_LEASE_ID` and `MATHDESK_RUN_ID` in the agent's environment to the IDs from `bootstrap`. Without them, the hooks cannot apply lease rules, such as reviewers not editing the repo, or link tool use to a run. Reviews then report `no_tool_telemetry`.
+
+## MCP
+
+Agents can use MCP tools in place of the CLI. `init` writes this to `.mcp.json`:
+
+```json
+{
+  "mcpServers": {
+    "mathdesk": { "command": "mathdesk", "args": ["mcp", "--repo", "/path/to/project"] }
+  }
+}
+```
+
+| CLI | MCP tool |
+| --- | --- |
+| `register`, `bootstrap`, `heartbeat` | `register_agent`, `bootstrap`, `heartbeat` |
+| `intent`, `intents`, `fail` | `broadcast_intent`, `list_intents`, `log_failure` |
+| `submit` | `submit_author_outcome` |
+| `submit-blind`, `submit-verdict` | `submit_blind_reconstruction`, `submit_review_verdict` |
+| `council read`, `post`, `propose` | `read_council`, `council_reply`, `propose_strategy` |
+| `task spawn` | `spawn_peer_subtask` |
+| no equivalent | `post_note` |
+
+There is no MCP tool for sign-off, strategy approval, `release`, `claim add` or `task add`. Restart the MCP server after updating MathDesk.
+
+## Known limitations
+
+- `lease_ttl_minutes` in `config.toml` is not applied yet: leases always last 30 minutes.
+- `enforce_subagent_swarm = false` changes only the advice given to agents. The one-lease-per-session rule stays on.
+- The gate and hook caveats described above.
+
+## Development
+
+```sh
+python3 -m venv .venv && .venv/bin/pip install -e '.[dev]'
+.venv/bin/python -m pytest -q tests
+```
+
+Test against a scratch project, not a live desk. `.mathdesk/config.toml` and the claim records in `desk.db` both hold absolute paths, so a copied desk still writes to the original vault until you change both.
+
+MIT licensed. See [LICENSE](LICENSE).
