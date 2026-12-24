@@ -1,15 +1,18 @@
-"""FastMCP server exposing MathDesk's agent-pull protocol to GPT, Claude, and Gemini."""
+"""MCP server (mcp 2.x MCPServer) exposing MathDesk's agent-pull protocol to GPT, Claude, and Gemini."""
 
 from __future__ import annotations
 
+import functools
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
-from mcp.server.fastmcp import FastMCP
+from mcp.server.mcpserver import MCPServer
+from mcp.server.mcpserver.exceptions import ToolError
 
 from mathdesk.bridges.lefttosolve import escalate_lts_problem, maybe_auto_escalate_stuck
 from mathdesk.config import load_config
-from mathdesk.db import DeskDB
+from mathdesk.db import AtomicityError, DeskDB
 from mathdesk.hooks.guard import check_obsidian_updated
 from mathdesk.hooks.tracer import append_trace_event
 from mathdesk.learning.auditor import audit_summary
@@ -33,12 +36,45 @@ from mathdesk.learning.strategist import (
 from mathdesk.vault import sync_all_views, sync_claim_note_from_db, write_review_note
 
 
-def build_mcp_server(repo_root: Path | None = None) -> FastMCP:
+def _report_refusals(fn: Callable[..., Any]) -> Callable[..., Any]:
+    """Turn the desk's deliberate refusals into ToolError.
+
+    mcp 2.x hides the message of any other exception from the client, so without this an agent
+    would never learn why the desk refused (sealed review, independence, expired lease, ...).
+    Other exceptions are real crashes: they stay hidden and are logged with a traceback.
+    """
+
+    @functools.wraps(fn)
+    def wrapper(*args: Any, **kwargs: Any) -> Any:
+        try:
+            return fn(*args, **kwargs)
+        except (AtomicityError, PermissionError, ValueError) as exc:
+            raise ToolError(str(exc)) from exc
+        except KeyError as exc:
+            # Desk lookups raise KeyError("Unknown lease: ..."); a bare missing key is a bug.
+            if exc.args and str(exc.args[0]).startswith("Unknown"):
+                raise ToolError(str(exc.args[0])) from exc
+            raise
+
+    return wrapper
+
+
+def build_mcp_server(repo_root: Path | None = None) -> MCPServer:
     cfg = load_config(repo_root)
     db = DeskDB(cfg.db_path, strict_cross_model=cfg.strict_cross_model_review)
-    mcp = FastMCP(f"mathdesk-{cfg.project_slug}")
+    mcp = MCPServer(
+        f"mathdesk-{cfg.project_slug}",
+        instructions=(
+            "MathDesk agent-pull protocol. Call register_agent, then bootstrap to lease a task; "
+            "broadcast_intent before working, heartbeat to keep the lease, log_failure for dead "
+            "ends, then submit_author_outcome or (for reviewers) submit_blind_reconstruction "
+            "before submit_review_verdict. Strategy goes through read_council, council_reply and "
+            "propose_strategy."
+        ),
+    )
 
     @mcp.tool()
+    @_report_refusals
     def register_agent(
         session_id: str,
         model_id: str,
@@ -58,6 +94,7 @@ def build_mcp_server(repo_root: Path | None = None) -> FastMCP:
         return {**rec, "swarm_directive": directive}
 
     @mcp.tool()
+    @_report_refusals
     def bootstrap(
         model_id: str,
         agent_harness: str,
@@ -104,11 +141,13 @@ def build_mcp_server(repo_root: Path | None = None) -> FastMCP:
         }
 
     @mcp.tool()
+    @_report_refusals
     def heartbeat(lease_id: str, since_note_id: int = 0) -> dict[str, Any]:
         """Extend an active lease and fetch new team collaboration notes."""
         return db.heartbeat(lease_id, since_note_id=since_note_id)
 
     @mcp.tool()
+    @_report_refusals
     def broadcast_intent(
         session_id: str,
         model_id: str,
@@ -126,11 +165,13 @@ def build_mcp_server(repo_root: Path | None = None) -> FastMCP:
         )
 
     @mcp.tool()
+    @_report_refusals
     def list_intents(claim_id: str | None = None) -> list[dict[str, Any]]:
         """List active intent broadcasts from concurrent agents."""
         return db.list_active_intents(claim_id=claim_id)
 
     @mcp.tool()
+    @_report_refusals
     def spawn_peer_subtask(
         parent_lease_id: str,
         role: str,
@@ -150,11 +191,13 @@ def build_mcp_server(repo_root: Path | None = None) -> FastMCP:
         return res
 
     @mcp.tool()
+    @_report_refusals
     def post_note(lease_id: str, model_id: str, content: str, kind: str = "finding") -> dict[str, Any]:
         """Share a status, finding, or problem note with concurrent agents."""
         return db.add_note(lease_id=lease_id, claim_id=None, model_id=model_id, kind=kind, content=content)
 
     @mcp.tool()
+    @_report_refusals
     def log_failure(
         lease_id: str,
         model_id: str,
@@ -180,6 +223,7 @@ def build_mcp_server(repo_root: Path | None = None) -> FastMCP:
         return {**rec, "auto_escalation": escalation} if escalation else rec
 
     @mcp.tool()
+    @_report_refusals
     def submit_author_outcome(
         lease_id: str,
         commit_sha: str,
@@ -202,6 +246,7 @@ def build_mcp_server(repo_root: Path | None = None) -> FastMCP:
         return {"submitted": True, **res}
 
     @mcp.tool()
+    @_report_refusals
     def submit_blind_reconstruction(lease_id: str, reconstruction: str) -> dict[str, Any]:
         """Phase 1 of Gate 2 sealed review: submit blind reconstruction before unsealing vault intent."""
         res = db.submit_blind_reconstruction(lease_id, reconstruction)
@@ -211,6 +256,7 @@ def build_mcp_server(repo_root: Path | None = None) -> FastMCP:
         return res
 
     @mcp.tool()
+    @_report_refusals
     def submit_review_verdict(
         lease_id: str,
         verdict: str,
@@ -235,6 +281,7 @@ def build_mcp_server(repo_root: Path | None = None) -> FastMCP:
         return {**res, "review_note": str(review_path), "trace_audit": trace_audit}
 
     @mcp.tool()
+    @_report_refusals
     def run_evals() -> dict[str, Any]:
         """Run the project's living ASSERT pytest eval suite."""
         res = run_eval_suite(cfg, db)
@@ -242,11 +289,13 @@ def build_mcp_server(repo_root: Path | None = None) -> FastMCP:
         return res
 
     @mcp.tool()
+    @_report_refusals
     def distill_hierarchical_learnings(min_cross_problem_hits: int = 2) -> dict[str, Any]:
         """Decompose problem-local learnings upward into domain playbooks, global best_skill.md, and global ASSERT evals."""
         return distill_learnings(cfg, db, min_cross_problem_hits=min_cross_problem_hits)
 
     @mcp.tool()
+    @_report_refusals
     def read_council() -> dict[str, Any]:
         """Read the high-level Research Council thread, Strategy Proposals, Claim DAG, and Failure Wiki."""
         return {
@@ -257,6 +306,7 @@ def build_mcp_server(repo_root: Path | None = None) -> FastMCP:
         }
 
     @mcp.tool()
+    @_report_refusals
     def council_reply(
         sender: str,
         content: str,
@@ -269,6 +319,7 @@ def build_mcp_server(repo_root: Path | None = None) -> FastMCP:
         )
 
     @mcp.tool()
+    @_report_refusals
     def set_claim_track(
         claim_id: str,
         track: str,
@@ -288,6 +339,7 @@ def build_mcp_server(repo_root: Path | None = None) -> FastMCP:
         return {"updated": True, "claim": db.get_claim(claim_id)}
 
     @mcp.tool()
+    @_report_refusals
     def propose_strategy(
         proposer_model: str,
         title: str,
@@ -309,6 +361,7 @@ def build_mcp_server(repo_root: Path | None = None) -> FastMCP:
         )
 
     @mcp.tool()
+    @_report_refusals
     def lts_escalate(
         problem_id: str,
         stuck_model: str,
@@ -318,11 +371,13 @@ def build_mcp_server(repo_root: Path | None = None) -> FastMCP:
         return escalate_lts_problem(cfg, db, problem_id, stuck_model=stuck_model, reason=reason)
 
     @mcp.tool()
+    @_report_refusals
     def h2_get_harness(claim_id: str | None = None) -> dict[str, Any]:
         """Load the effective 8-component Harness² (task-local if initialized, else persistent)."""
         return load_effective_harness(cfg, claim_id=claim_id)
 
     @mcp.tool()
+    @_report_refusals
     def h2_propose(
         claim_id: str,
         component: str,
@@ -344,16 +399,19 @@ def build_mcp_server(repo_root: Path | None = None) -> FastMCP:
         )
 
     @mcp.tool()
+    @_report_refusals
     def h2_probe(step_id: str, probe_result: str, improved: bool) -> dict[str, Any]:
         """Harness² Task-Level Step 2 (PROBE): record contrastive behavioral probe outcome."""
         return probe_task_edit(db, step_id=step_id, probe_result=probe_result, improved=improved)
 
     @mcp.tool()
+    @_report_refusals
     def h2_compose(claim_id: str, script_name: str = "") -> dict[str, Any]:
         """Harness² Task-Level Step 3 (COMPOSE): merge probed_pass edits into the task-local Harness²."""
         return compose_task_harness(cfg, db, claim_id=claim_id, script_name=script_name)
 
     @mcp.tool()
+    @_report_refusals
     def h2_reflect(claim_id: str | None = None) -> dict[str, Any]:
         """Harness² Harnessing-Level Recursion (REFLECT): promote composed task edits into Persistent Harness² & run ASSERT evals."""
         return reflect_to_persistent_harness(cfg, db, claim_id=claim_id)

@@ -213,7 +213,7 @@ def cmd_verify(repo: Optional[Path] = typer.Option(None, "--repo")) -> None:
 
 @app.command("mcp")
 def cmd_mcp(repo: Optional[Path] = typer.Option(None, "--repo")) -> None:
-    """Start the local stdio FastMCP server for Claude, GPT/Codex, and Gemini."""
+    """Start the local stdio MCP server for Claude, GPT/Codex, and Gemini."""
     from mathdesk.mcp_server import build_mcp_server
 
     server = build_mcp_server(repo)

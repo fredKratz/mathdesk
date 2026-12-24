@@ -1,7 +1,7 @@
 # MathDesk — A Local-First, Learnable Harness for AI-Driven Math Research
 
 > **Status:** Design Blueprint (v0.2)  
-> **Stack:** Python (`uv`, `typer`, `fastmcp`, `fastapi`, `pydantic`, `sqlite3`, `pytest`)  
+> **Stack:** Python (`uv`, `typer`, `mcp` (2.x MCPServer), `fastapi`, `pydantic`, `sqlite3`, `pytest`)  
 > **Mode:** Agent-pull (Claude, GPT/Codex, Gemini via MCP + CLI + `join.txt`)  
 > **Scope:** Lives inside each research project (Obsidian project folder + linked Git/Lean repo + local live dashboard)
 
@@ -278,7 +278,7 @@ Agentic Math/
   DESIGN.md                      # This architecture blueprint
   src/mathdesk/
     cli.py                       # Typer CLI: init, serve, doctor, bootstrap, lease, fail, note, submit, eval, evolve
-    mcp_server.py                # FastMCP server exposing the exact same Desk tools
+    mcp_server.py                # MCP server (mcp 2.x MCPServer) exposing the exact same Desk tools
     web/
       server.py                  # FastAPI + SSE local live dashboard (graph, proof viewer, traces, evals, sign-off)
       static/                    # Lightweight local UI (interactive graph + live stream, zero external cloud deps)
