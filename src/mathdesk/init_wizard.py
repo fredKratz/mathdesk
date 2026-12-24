@@ -78,7 +78,9 @@ This project is coordinated by MathDesk (agent-pull across GPT, Claude, and Gemi
      mathdesk bootstrap --model <your-model-id> --harness <claude-code|codex|gemini-cli> --session <unique-sub-id> --role <role> [--subagent]
    (Or call the `register_agent` / `bootstrap` MCP tools.)
 
-2. READ FAILURE WIKI & NOTES FIRST:
+2. READ THE ONTOLOGY, FAILURE WIKI & NOTES FIRST:
+   `bootstrap` returns `ontology`: what the claim still assumes, dead ends nearby, and lessons from other problems.
+   Look up anything else with `mathdesk ontology show <claim>` or `mathdesk ontology search "<words>"`.
    Never repeat a strategy already recorded in `failures` unless you change the step that broke.
 
 3. RESPECT HOOKS, SWARM DELEGATION & ATOMICITY:
@@ -95,6 +97,8 @@ This project is coordinated by MathDesk (agent-pull across GPT, Claude, and Gemi
 5. LOG DEAD ENDS:
    Before abandoning an approach, run:
    mathdesk fail <lease_id> --pattern <tag> --strategy "..." --breaks-at "..." --salvage "..."
+   If it matches one of the `open_lessons` it returns, add it: mathdesk ontology support <lesson> --failure <id> --by <session>
+   If it would help on other problems too, propose a lesson: mathdesk ontology propose "<name>" --area ... --lesson ... --failure <id> --by <session>
 """,
     )
     created.append(join_txt)

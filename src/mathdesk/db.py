@@ -41,6 +41,16 @@ CREATE TABLE IF NOT EXISTS claims (
     updated_at TEXT NOT NULL
 );
 
+CREATE TABLE IF NOT EXISTS ontology_labels (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    theorem TEXT NOT NULL,
+    hypothesis TEXT NOT NULL,
+    label TEXT NOT NULL,
+    reason TEXT NOT NULL,
+    set_by TEXT NOT NULL,
+    created_at TEXT NOT NULL
+);
+
 CREATE TABLE IF NOT EXISTS tasks (
     id TEXT PRIMARY KEY,
     claim_id TEXT,

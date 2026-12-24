@@ -78,6 +78,15 @@ from mathdesk.learning.strategist import (
     post_council_message,
 )
 from mathdesk.models import ClaimStatus, Role, Verdict
+from mathdesk.ontology import (
+    LessonStore,
+    agent_slice,
+    build_local,
+    label_hypothesis,
+    open_lessons,
+    scan,
+    search,
+)
 from mathdesk.vault import (
     create_claim_note,
     sync_all_views,
@@ -96,6 +105,7 @@ skill_app = typer.Typer(help="SkillOpt (Microsoft Research): bounded, validation
 council_app = typer.Typer(help="High-level Strategist & multi-agent Research Council across GPT, Claude, and Gemini.")
 lts_app = typer.Typer(help="LeftToSolve Mode: pull open problems, heartbeat leases, and run hierarchical learning distillation.")
 h2_app = typer.Typer(help="Harness² (Google Research): 8-component modular harness + 2-level Propose-Probe-Compose & Reflect.")
+ontology_app = typer.Typer(help="What is known: this problem's claims and gaps, and lessons shared by every problem.")
 
 app.add_typer(claim_app, name="claim")
 app.add_typer(task_app, name="task")
@@ -106,6 +116,7 @@ app.add_typer(skill_app, name="skill")
 app.add_typer(council_app, name="council")
 app.add_typer(lts_app, name="lts")
 app.add_typer(h2_app, name="h2")
+app.add_typer(ontology_app, name="ontology")
 
 # soft_wrap: piped output must not be broken into 80-column lines.
 console = Console(soft_wrap=True)
@@ -501,6 +512,7 @@ def cmd_bootstrap(
                 "problem_skill": skill_stack["problem_skill"],
                 "harness2": h2,
                 "swarm_directive": directive,
+                "ontology": agent_slice(cfg, db, res["task"]["claim_id"], lease=res["lease"]),
                 **res,
             },
             indent=2,
@@ -555,6 +567,7 @@ def cmd_fail(
     )
     escalation = maybe_auto_escalate_stuck(cfg, db, claim_id=rec.get("claim_id"), model_id=model)
     sync_all_views(cfg, db)
+    rec = {**rec, "open_lessons": open_lessons(cfg)}
     if escalation:
         rec = {**rec, "auto_escalation": escalation}
     typer.echo(json.dumps(rec, indent=2))
@@ -592,6 +605,121 @@ def cmd_submit(
     typer.echo(json.dumps(res, indent=2))
 
 
+def _ontology_call(action):
+    """Print the result as JSON, or the reason it was refused."""
+    try:
+        res = action()
+    except (ValueError, KeyError, OSError, subprocess.TimeoutExpired) as exc:
+        err_console.print(f"Refused: {exc}", style="red", markup=False)
+        raise typer.Exit(code=1)
+    typer.echo(json.dumps(res, indent=2, ensure_ascii=False))
+
+
+@ontology_app.command("scan")
+def cmd_ontology_scan(repo: Optional[Path] = typer.Option(None, "--repo")) -> None:
+    """Read the compiled Lean for unproved assumptions and links between claims. Can take minutes."""
+    cfg, db = _ctx(repo)
+
+    def run():
+        out = scan(cfg, db)
+        gaps = [
+            f"{i}: {g['name']} ({g['state']})"
+            for i, n in build_local(cfg, db)["claims"].items() for g in n["gaps"] if g["state"] != "closed"
+        ]  # fmt: skip
+        return {
+            "read": list(out["commits"]), "skipped": out["skipped"], "missing": out["graph"]["missing"], "open_gaps": gaps
+        }  # fmt: skip
+
+    _ontology_call(run)
+
+
+@ontology_app.command("show")
+def cmd_ontology_show(
+    claim_id: Optional[str] = typer.Argument(None, help="Leave out for the whole problem's gaps and lessons."),
+    repo: Optional[Path] = typer.Option(None, "--repo"),
+) -> None:
+    """Show what an agent working on a claim is given."""
+    cfg, db = _ctx(repo)
+
+    def run():
+        if claim_id and not db.get_claim(claim_id):
+            raise ValueError(f"unknown claim {claim_id}")
+        return agent_slice(cfg, db, claim_id)
+
+    _ontology_call(run)
+
+
+@ontology_app.command("search")
+def cmd_ontology_search(query: str = typer.Argument(...), repo: Optional[Path] = typer.Option(None, "--repo")) -> None:
+    """Find claims, dead ends and lessons that contain every word."""
+    cfg, db = _ctx(repo)
+    _ontology_call(lambda: search(cfg, db, query))
+
+
+@ontology_app.command("label")
+def cmd_ontology_label(
+    theorem: str = typer.Argument(...),
+    hypothesis: str = typer.Argument(...),
+    label: str = typer.Argument(..., help="gap: still to prove. input: only describes what the theorem is about."),
+    reason: str = typer.Option(..., "--reason"),
+    by: str = typer.Option(..., "--by"),
+    repo: Optional[Path] = typer.Option(None, "--repo"),
+) -> None:
+    """Correct whether a hypothesis counts as a gap."""
+    cfg, db = _ctx(repo)
+    _ontology_call(
+        lambda: label_hypothesis(cfg, db, theorem=theorem, hypothesis=hypothesis, label=label, reason=reason, by=by)
+    )
+
+
+@ontology_app.command("lessons")
+def cmd_ontology_lessons() -> None:
+    """List every global lesson with its evidence."""
+    _ontology_call(lambda: LessonStore().list())
+
+
+@ontology_app.command("propose")
+def cmd_ontology_propose(
+    name: str = typer.Argument(..., help="Short name, e.g. 'Check which way a reduction runs'."),
+    area: str = typer.Option(..., "--area", help="Group it belongs to, e.g. 'Proof strategy'."),
+    lesson: str = typer.Option(..., "--lesson", help="What to do differently, in general terms."),
+    failure: list[int] = typer.Option(..., "--failure", help="Dead end ID on this desk. Repeat for more."),
+    by: str = typer.Option(..., "--by"),
+    repo: Optional[Path] = typer.Option(None, "--repo"),
+) -> None:
+    """Propose a global lesson, backed by dead ends recorded on this desk."""
+    cfg, db = _ctx(repo)
+    _ontology_call(
+        lambda: LessonStore().propose(
+            db, cfg.project_slug, area=area, name=name, lesson=lesson, failure_ids=failure, by=by
+        )
+    )
+
+
+@ontology_app.command("support")
+def cmd_ontology_support(
+    lesson_id: str = typer.Argument(...),
+    failure: list[int] = typer.Option(..., "--failure", help="Dead end ID on this desk. Repeat for more."),
+    by: str = typer.Option(..., "--by"),
+    repo: Optional[Path] = typer.Option(None, "--repo"),
+) -> None:
+    """Add dead ends recorded on this desk as evidence for a lesson."""
+    cfg, db = _ctx(repo)
+    _ontology_call(lambda: LessonStore().support(db, cfg.project_slug, lesson_id, failure_ids=failure, by=by))
+
+
+@ontology_app.command("approve")
+def cmd_ontology_approve(lesson_id: str = typer.Argument(...), by: str = typer.Option(..., "--by")) -> None:
+    """Human only: share a lesson with every problem. Needs dead ends from two problems."""
+    _ontology_call(lambda: LessonStore().decide(lesson_id, approve=True, by=by))
+
+
+@ontology_app.command("reject")
+def cmd_ontology_reject(lesson_id: str = typer.Argument(...), by: str = typer.Option(..., "--by")) -> None:
+    """Human only: reject a lesson, or withdraw an approved one."""
+    _ontology_call(lambda: LessonStore().decide(lesson_id, approve=False, by=by))
+
+
 @app.command("submit-blind")
 def cmd_submit_blind(
     lease_id: str = typer.Argument(...),
@@ -604,6 +732,8 @@ def cmd_submit_blind(
     lease = db.get_lease(lease_id)
     if lease:
         append_trace_event(cfg.traces_dir, lease["run_id"], "blind_submitted", {"lease_id": lease_id})
+        claim = res["unsealed_claim"]
+        res["ontology"] = agent_slice(cfg, db, claim["id"] if claim else None, lease=lease)
     typer.echo(json.dumps(res, indent=2))
 
 

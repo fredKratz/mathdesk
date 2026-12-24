@@ -24,6 +24,16 @@ class ProjectConfig(BaseModel):
     gate_command: str = ""
     # Staging a file under these paths runs ci/test.py in the commit hook.
     gate_paths: list[str] = Field(default_factory=lambda: ["ci/"])
+    # `mathdesk ontology scan` reads compiled Lean. The module of a claim, e.g. "MetricTSP.{claim}". Empty uses its Lean file.
+    ontology_module: str = ""
+    # Folders holding the compiled files and their imports. `~` and `*` work.
+    ontology_lean_path: list[str] = Field(default_factory=list)
+    # Standing hypotheses of the problem, e.g. "MetricTSP.IsMetric". They never count as gaps.
+    ontology_settings: list[str] = Field(default_factory=list)
+    # Optional table of claim, file, theorem (tab-separated) for claims that list no theorems on the desk.
+    ontology_headlines: str = ""
+    # Optional command that compiles the files first, run in the repo.
+    ontology_build: str = ""
     models: list[str] = Field(default_factory=lambda: ["claude", "gpt", "gemini"])
     strict_cross_model_review: bool = False
     allow_subagent_review: bool = True
@@ -85,6 +95,11 @@ class ProjectConfig(BaseModel):
             f'pinned_statement_file = "{self.pinned_statement_file}"\n'
             f"gate_command = {json.dumps(self.gate_command)}\n"
             f"gate_paths = {json.dumps(self.gate_paths)}\n"
+            f"ontology_module = {json.dumps(self.ontology_module)}\n"
+            f"ontology_lean_path = {json.dumps(self.ontology_lean_path)}\n"
+            f"ontology_settings = {json.dumps(self.ontology_settings)}\n"
+            f"ontology_headlines = {json.dumps(self.ontology_headlines)}\n"
+            f"ontology_build = {json.dumps(self.ontology_build)}\n"
             f"models = [{models_list}]\n"
             f"strict_cross_model_review = {'true' if self.strict_cross_model_review else 'false'}\n"
             f"allow_subagent_review = {'true' if self.allow_subagent_review else 'false'}\n"

@@ -34,6 +34,7 @@ from mathdesk.learning.strategist import (
     list_strategy_proposals,
     post_council_message,
 )
+from mathdesk.ontology import LessonStore, agent_slice, open_lessons, search
 from mathdesk.vault import sync_all_views, sync_claim_note_from_db, write_review_note
 
 
@@ -67,6 +68,7 @@ def build_mcp_server(repo_root: Path | None = None) -> MCPServer:
         f"mathdesk-{cfg.project_slug}",
         instructions=(
             "MathDesk agent-pull protocol. Call register_agent, then bootstrap to lease a task; "
+            "read its `ontology` for unproved assumptions, dead ends and lessons, and ontology_lookup for more; "
             "broadcast_intent before working, heartbeat to keep the lease, log_failure for dead "
             "ends, then submit_author_outcome or (for reviewers) submit_blind_reconstruction "
             "before submit_review_verdict. Strategy goes through read_council, council_reply and "
@@ -140,6 +142,7 @@ def build_mcp_server(repo_root: Path | None = None) -> MCPServer:
             "problem_skill": skill_stack["problem_skill"],
             "harness2": h2,
             "swarm_directive": directive,
+            "ontology": agent_slice(cfg, db, res["task"]["claim_id"], lease=res["lease"]),
             **res,
         }
 
@@ -210,7 +213,9 @@ def build_mcp_server(repo_root: Path | None = None) -> MCPServer:
         lean_error: str = "",
         salvage: str = "",
     ) -> dict[str, Any]:
-        """Record a dead end in the shared Failure Wiki so no other model repeats it."""
+        """Record a dead end in the shared Failure Wiki so no other model repeats it.
+
+        If it is an instance of one of the returned `open_lessons`, call `support_lesson` with its `id`."""
         rec = db.log_failure(
             claim_id=None,
             lease_id=lease_id,
@@ -223,7 +228,38 @@ def build_mcp_server(repo_root: Path | None = None) -> MCPServer:
         )
         escalation = maybe_auto_escalate_stuck(cfg, db, claim_id=rec.get("claim_id"), model_id=model_id)
         sync_all_views(cfg, db)
+        rec = {**rec, "open_lessons": open_lessons(cfg)}
         return {**rec, "auto_escalation": escalation} if escalation else rec
+
+    @mcp.tool()
+    @_report_refusals
+    def ontology_lookup(claim_id: str | None = None, query: str | None = None) -> dict[str, Any]:
+        """Look up what is known: one claim's unproved assumptions, links and dead ends, or a word search over
+        claims, dead ends and lessons. With neither, the open gaps and lessons for the whole problem.
+
+        Reviewers: submit your blind reconstruction before looking up the claim you are reviewing."""
+        if query:
+            return search(cfg, db, query)
+        if claim_id and not db.get_claim(claim_id):
+            raise KeyError(f"Unknown claim: {claim_id}")
+        return agent_slice(cfg, db, claim_id)
+
+    @mcp.tool()
+    @_report_refusals
+    def propose_lesson(area: str, name: str, lesson: str, failure_ids: list[int], proposed_by: str) -> dict[str, Any]:
+        """Propose a lesson that would help on other problems too, backed by dead ends recorded on this desk.
+
+        Say what to do differently, in general terms. Other problems see it once dead ends from two problems
+        support it and a person approves it. If a lesson already covers this, use `support_lesson`."""
+        return LessonStore().propose(
+            db, cfg.project_slug, area=area, name=name, lesson=lesson, failure_ids=failure_ids, by=proposed_by
+        )
+
+    @mcp.tool()
+    @_report_refusals
+    def support_lesson(lesson_id: str, failure_ids: list[int], added_by: str) -> dict[str, Any]:
+        """Add dead ends recorded on this desk as evidence for an existing lesson."""
+        return LessonStore().support(db, cfg.project_slug, lesson_id, failure_ids=failure_ids, by=added_by)
 
     @mcp.tool()
     @_report_refusals
@@ -261,6 +297,8 @@ def build_mcp_server(repo_root: Path | None = None) -> MCPServer:
         lease = db.get_lease(lease_id)
         if lease:
             append_trace_event(cfg.traces_dir, lease["run_id"], "blind_submitted", {"lease_id": lease_id})
+            claim = res["unsealed_claim"]
+            res["ontology"] = agent_slice(cfg, db, claim["id"] if claim else None, lease=lease)
         return res
 
     @mcp.tool()
