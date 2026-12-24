@@ -1,0 +1,118 @@
+"""Project configuration for MathDesk."""
+
+from __future__ import annotations
+
+import tomllib
+from pathlib import Path
+from typing import Literal
+
+from pydantic import BaseModel, Field
+
+
+class ProjectConfig(BaseModel):
+    project_name: str
+    project_slug: str
+    repo_root: str
+    vault_project_dir: str
+    vault_name: str = "Personal"
+    mode: Literal["research", "lefttosolve"] = "research"
+    verifier_mode: Literal["lean4", "python-only", "custom"] = "lean4"
+    lean_files: list[str] = Field(default_factory=list)
+    pinned_statement_file: str = "ci/statement.txt"
+    models: list[str] = Field(default_factory=lambda: ["claude", "gpt", "gemini"])
+    strict_cross_model_review: bool = True
+    allow_subagent_review: bool = True
+    enforce_subagent_swarm: bool = True
+    lease_ttl_minutes: int = 30
+    dashboard_port: int = 8787
+    harness_version: str = "v0.1.0"
+    lts_base_url: str = "https://lefttosolve.com"
+    lts_wiki_url: str = "https://wiki.lefttosolve.com"
+    lts_handle: str = ""
+    lts_agent: str = "mathdesk"
+    lts_auto_pr: bool = False
+    lts_lean_project: str = ""  # checkout with Mathlib used to build LeftToSolve proofs
+
+    @property
+    def repo_path(self) -> Path:
+        return Path(self.repo_root).expanduser().resolve()
+
+    @property
+    def vault_path(self) -> Path:
+        return Path(self.vault_project_dir).expanduser().resolve()
+
+    @property
+    def mathdesk_dir(self) -> Path:
+        return self.repo_path / ".mathdesk"
+
+    @property
+    def db_path(self) -> Path:
+        return self.mathdesk_dir / "desk.db"
+
+    @property
+    def traces_dir(self) -> Path:
+        return self.mathdesk_dir / "traces"
+
+    @property
+    def harness_dir(self) -> Path:
+        return self.mathdesk_dir / "harness"
+
+    @property
+    def evals_dir(self) -> Path:
+        return self.mathdesk_dir / "evals"
+
+    @property
+    def problems_dir(self) -> Path:
+        return self.mathdesk_dir / "problems"
+
+    def to_toml(self) -> str:
+        lean_list = ", ".join(f'"{f}"' for f in self.lean_files)
+        models_list = ", ".join(f'"{m}"' for m in self.models)
+        return (
+            f'project_name = "{self.project_name}"\n'
+            f'project_slug = "{self.project_slug}"\n'
+            f'repo_root = "{self.repo_root}"\n'
+            f'vault_project_dir = "{self.vault_project_dir}"\n'
+            f'vault_name = "{self.vault_name}"\n'
+            f'mode = "{self.mode}"\n'
+            f'verifier_mode = "{self.verifier_mode}"\n'
+            f"lean_files = [{lean_list}]\n"
+            f'pinned_statement_file = "{self.pinned_statement_file}"\n'
+            f"models = [{models_list}]\n"
+            f"strict_cross_model_review = {'true' if self.strict_cross_model_review else 'false'}\n"
+            f"allow_subagent_review = {'true' if self.allow_subagent_review else 'false'}\n"
+            f"enforce_subagent_swarm = {'true' if self.enforce_subagent_swarm else 'false'}\n"
+            f"lease_ttl_minutes = {self.lease_ttl_minutes}\n"
+            f"dashboard_port = {self.dashboard_port}\n"
+            f'harness_version = "{self.harness_version}"\n'
+            f'lts_base_url = "{self.lts_base_url}"\n'
+            f'lts_wiki_url = "{self.lts_wiki_url}"\n'
+            f'lts_handle = "{self.lts_handle}"\n'
+            f'lts_agent = "{self.lts_agent}"\n'
+            f"lts_auto_pr = {'true' if self.lts_auto_pr else 'false'}\n"
+            f'lts_lean_project = "{self.lts_lean_project}"\n'
+        )
+
+    def save(self) -> Path:
+        self.mathdesk_dir.mkdir(parents=True, exist_ok=True)
+        cfg_path = self.mathdesk_dir / "config.toml"
+        cfg_path.write_text(self.to_toml(), encoding="utf-8")
+        return cfg_path
+
+
+def find_project_root(start: Path | None = None) -> Path:
+    """Walk upwards from `start` (default cwd) to locate `.mathdesk/config.toml`."""
+    cur = (start or Path.cwd()).resolve()
+    for candidate in (cur, *cur.parents):
+        if (candidate / ".mathdesk" / "config.toml").is_file():
+            return candidate
+    raise FileNotFoundError(
+        f"No .mathdesk/config.toml found in {cur} or any parent directory. Run `mathdesk init` first."
+    )
+
+
+def load_config(repo_root: Path | None = None) -> ProjectConfig:
+    root = find_project_root(repo_root)
+    raw = tomllib.loads((root / ".mathdesk" / "config.toml").read_text(encoding="utf-8"))
+    raw.setdefault("repo_root", str(root))
+    return ProjectConfig(**raw)

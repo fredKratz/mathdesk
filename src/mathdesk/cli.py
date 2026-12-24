@@ -1,0 +1,1099 @@
+"""MathDesk Typer CLI: init, serve, agent-pull desk, hooks, evals, and proof writing."""
+
+from __future__ import annotations
+
+import json
+import os
+import re
+import sys
+from pathlib import Path
+from typing import Optional
+
+import typer
+import uvicorn
+from rich.console import Console
+from rich.table import Table
+
+from mathdesk.bridges.lefttosolve import (
+    complete_lts_problem,
+    escalate_lts_problem,
+    heartbeat_all_lts_leases,
+    list_lts_leases,
+    maybe_auto_escalate_stuck,
+    pull_next_problem,
+    release_lts_problem,
+    sync_failure_upstream,
+)
+from mathdesk.config import load_config
+from mathdesk.db import AtomicityError, DeskDB, IndependenceError
+from mathdesk.git_ops import current_branch, head_sha, staged_files
+from mathdesk.hooks.guard import check_commit_atomicity, check_obsidian_updated, check_tool_use
+from mathdesk.hooks.tracer import append_trace_event
+from mathdesk.init_wizard import initialize_project
+from mathdesk.lean import check_environment, compute_decl_hash, run_gate1_check, run_repo_gate1
+from mathdesk.learning.auditor import audit_summary
+from mathdesk.learning.evals import (
+    audit_harness_bloat,
+    promote_candidate_eval,
+    run_eval_suite,
+)
+from mathdesk.learning.evolve import (
+    approve_harness_patch,
+    list_harness_patches,
+    reject_harness_patch,
+    scan_and_propose_patches,
+)
+from mathdesk.learning.harness2 import (
+    HARNESS2_COMPONENTS,
+    build_swarm_directive,
+    compose_task_harness,
+    ensure_persistent_harness,
+    get_harness2_overview,
+    init_task_harness,
+    load_effective_harness,
+    probe_task_edit,
+    promote_project_to_global_harness,
+    propose_task_edit,
+    reflect_to_persistent_harness,
+)
+from mathdesk.learning.hierarchy import (
+    distill_learnings,
+    get_hierarchical_skill_stack,
+    list_hierarchical_summary,
+)
+from mathdesk.learning.skillopt import (
+    ensure_best_skill,
+    list_skill_versions,
+    promote_skill_version,
+    reflect_and_propose_from_failures,
+    rollback_skill_version,
+)
+from mathdesk.learning.strategist import (
+    approve_strategy_proposal,
+    create_strategy_proposal,
+    list_council_messages,
+    list_strategy_proposals,
+    post_council_message,
+)
+from mathdesk.models import ClaimStatus, Role, Verdict
+from mathdesk.vault import (
+    create_claim_note,
+    sync_all_views,
+    sync_claim_note_from_db,
+    write_review_note,
+)
+from mathdesk.writing.compiler import compile_proof_manuscript
+
+app = typer.Typer(help="MathDesk — Local-first, learnable harness for AI-driven math research.")
+claim_app = typer.Typer(help="Manage Obsidian-synced mathematical claims.")
+task_app = typer.Typer(help="Manage Desk tasks.")
+hook_app = typer.Typer(help="Deterministic Git & Agent CLI hook entrypoints.")
+eval_app = typer.Typer(help="Living ASSERT eval suite & harness evolution.")
+evolve_app = typer.Typer(help="Self-HPO HarnessOptimizer: scan failures, propose & promote harness patches.")
+skill_app = typer.Typer(help="SkillOpt (Microsoft Research): bounded, validation-gated evolution of best_skill.md.")
+council_app = typer.Typer(help="High-level Strategist & multi-agent Research Council across GPT, Claude, and Gemini.")
+lts_app = typer.Typer(help="LeftToSolve Mode: pull open problems, heartbeat leases, and run hierarchical learning distillation.")
+h2_app = typer.Typer(help="Harness² (Google Research): 8-component modular harness + 2-level Propose-Probe-Compose & Reflect.")
+
+app.add_typer(claim_app, name="claim")
+app.add_typer(task_app, name="task")
+app.add_typer(hook_app, name="hook")
+app.add_typer(eval_app, name="eval")
+app.add_typer(evolve_app, name="evolve")
+app.add_typer(skill_app, name="skill")
+app.add_typer(council_app, name="council")
+app.add_typer(lts_app, name="lts")
+app.add_typer(h2_app, name="h2")
+
+console = Console()
+
+
+def _ctx(repo: Optional[Path] = None):
+    cfg = load_config(repo)
+    db = DeskDB(cfg.db_path, strict_cross_model=cfg.strict_cross_model_review)
+    return cfg, db
+
+
+def _slugify(name: str) -> str:
+    return re.sub(r"[^a-z0-9]+", "-", name.lower()).strip("-") or "math-project"
+
+
+@app.command("init")
+def cmd_init(
+    project_name: Optional[str] = typer.Option(None, "--name", help="Human-readable project name."),
+    vault_dir: Optional[Path] = typer.Option(None, "--vault-dir", help="Obsidian project folder path."),
+    vault_name: str = typer.Option("Personal", "--vault-name", help="Obsidian vault name for obsidian:// links."),
+    repo: Path = typer.Option(Path("."), "--repo", help="Target Git/Lean repository directory."),
+    mode: str = typer.Option("research", "--mode", help="Workspace mode: research | lefttosolve."),
+    verifier: str = typer.Option("lean4", "--verifier", help="Verifier mode: lean4 | python-only | custom."),
+    port: int = typer.Option(8787, "--port", help="Local live dashboard port."),
+    serve: bool = typer.Option(False, "--serve", help="Start the local live web dashboard immediately after init."),
+    non_interactive: bool = typer.Option(False, "--yes", help="Skip interactive prompts."),
+) -> None:
+    """Initialize MathDesk inside a project repo and Obsidian project folder."""
+    repo = repo.expanduser().resolve()
+    if not project_name:
+        default_name = repo.name
+        project_name = default_name if non_interactive else typer.prompt("Project name", default=default_name)
+    slug = _slugify(project_name)
+    if not vault_dir:
+        default_vault = Path.home() / "Vaults" / vault_name / "Engineering" / "Projects" / project_name
+        vault_dir = (
+            default_vault
+            if non_interactive
+            else Path(typer.prompt("Obsidian project folder", default=str(default_vault)))
+        )
+
+    result = initialize_project(
+        project_name=project_name,
+        project_slug=slug,
+        repo_root=repo,
+        vault_project_dir=vault_dir,
+        vault_name=vault_name,
+        mode=mode,
+        verifier_mode=verifier,
+        dashboard_port=port,
+    )
+    console.print(f"[green]Initialized MathDesk for '{project_name}'[/green]")
+    console.print(f"  Config:   {result['config_path']}")
+    console.print(f"  Obsidian: {result['vault_dir']}")
+    console.print(f"  Git hooks installed:   {len(result['git_hooks'])}")
+    console.print(f"  Agent hooks installed: {len(result['agent_hooks'])}")
+
+    env_report = check_environment(repo, Path(str(result["vault_dir"])))
+    table = Table(title="Environment & Lean Gate Preflight")
+    table.add_column("Check")
+    table.add_column("Status")
+    table.add_column("Detail")
+    for c in env_report["checks"]:
+        table.add_row(c["name"], "[green]OK[/green]" if c["ok"] else "[yellow]MISSING[/yellow]", c["detail"])
+    console.print(table)
+    if verifier == "lean4" and not env_report["lean_ready"]:
+        console.print("[yellow]Warning:[/yellow] Lean 4 (`lean`/`lake`) not detected. Install elan to run full Gate 1 kernel checks.")
+
+    if serve:
+        from mathdesk.web.server import create_app
+
+        cfg = load_config(repo)
+        console.print(f"[cyan]Starting live dashboard at http://127.0.0.1:{cfg.dashboard_port}[/cyan]")
+        uvicorn.run(create_app(cfg), host="127.0.0.1", port=cfg.dashboard_port)
+
+
+@app.command("serve")
+def cmd_serve(
+    repo: Optional[Path] = typer.Option(None, "--repo"),
+    port: Optional[int] = typer.Option(None, "--port"),
+) -> None:
+    """Run the local live web dashboard (Obsidian graph, proof viewer, traces, evals, sign-off)."""
+    from mathdesk.web.server import create_app
+
+    cfg = load_config(repo)
+    p = port or cfg.dashboard_port
+    console.print(f"[cyan]MathDesk live dashboard: http://127.0.0.1:{p}[/cyan]")
+    uvicorn.run(create_app(cfg), host="127.0.0.1", port=p)
+
+
+@app.command("doctor")
+def cmd_doctor(repo: Optional[Path] = typer.Option(None, "--repo")) -> None:
+    """Verify Lean 4 toolchain, CI gate scripts, Obsidian vault, and hooks."""
+    cfg = load_config(repo)
+    report = check_environment(cfg.repo_path, cfg.vault_path)
+    console.print(json.dumps(report, indent=2))
+
+
+@app.command("verify")
+def cmd_verify(repo: Optional[Path] = typer.Option(None, "--repo")) -> None:
+    """Run Gate 1 machine verification (delegates to repo ci/check.py + ci/test.py when present)."""
+    cfg = load_config(repo)
+    res = run_repo_gate1(cfg.repo_path, cfg.lean_files, cfg.pinned_statement_file)
+    console.print(json.dumps(res, indent=2))
+    if res.get("verdict") != "accepted":
+        raise typer.Exit(code=1)
+
+
+@app.command("mcp")
+def cmd_mcp(repo: Optional[Path] = typer.Option(None, "--repo")) -> None:
+    """Start the local stdio FastMCP server for Claude, GPT/Codex, and Gemini."""
+    from mathdesk.mcp_server import build_mcp_server
+
+    server = build_mcp_server(repo)
+    server.run()
+
+
+@claim_app.command("add")
+def cmd_claim_add(
+    claim_id: str = typer.Argument(..., help="Short ID e.g. C01"),
+    title: str = typer.Argument(..., help="Claim title"),
+    lean_file: str = typer.Option("", "--lean-file"),
+    decls: str = typer.Option("", "--decls", help="Comma-separated Lean declaration names."),
+    depends_on: str = typer.Option("", "--depends-on", help="Comma-separated prerequisite claim IDs."),
+    track: str = typer.Option("Main", "--track", help="Interpretation / sub-programme track."),
+    polarity: str = typer.Option("proves", "--polarity", help="proves | refutes | open"),
+    statement: str = typer.Option("State the claim here.", "--statement"),
+    repo: Optional[Path] = typer.Option(None, "--repo"),
+) -> None:
+    cfg, db = _ctx(repo)
+    decl_list = [d.strip() for d in decls.split(",") if d.strip()]
+    dep_list = [d.strip() for d in depends_on.split(",") if d.strip()]
+    path = create_claim_note(
+        cfg,
+        db,
+        claim_id=claim_id,
+        slug=_slugify(title),
+        title=title,
+        statement=statement,
+        lean_file=lean_file,
+        lean_decls=decl_list,
+        depends_on=dep_list,
+        track=track,
+        polarity=polarity,
+    )
+    sync_all_views(cfg, db)
+    console.print(f"[green]Created claim {claim_id}[/green] → {path}")
+
+
+@claim_app.command("list")
+def cmd_claim_list(repo: Optional[Path] = typer.Option(None, "--repo")) -> None:
+    _, db = _ctx(repo)
+    table = Table(title="Claims")
+    for col in ("ID", "Track", "Title", "Status", "Sign-Off"):
+        table.add_column(col)
+    for c in db.list_claims():
+        table.add_row(c["id"], c.get("track", "Main"), c["title"], c["status"], "YES" if c["human_signoff"] else "no")
+    console.print(table)
+
+
+@claim_app.command("set-track")
+def cmd_claim_set_track(
+    claim_id: str = typer.Argument(...),
+    track: str = typer.Option(..., "--track", help="Track / interpretation name"),
+    polarity: Optional[str] = typer.Option(None, "--polarity", help="proves | refutes | open"),
+    repo: Optional[Path] = typer.Option(None, "--repo"),
+) -> None:
+    """Assign or reorganize a claim into a Track/Interpretation and sync Obsidian."""
+    cfg, db = _ctx(repo)
+    claim = db.get_claim(claim_id)
+    if not claim:
+        console.print(f"[red]Unknown claim:[/red] {claim_id}")
+        raise typer.Exit(code=1)
+    with db.transaction() as conn:
+        if polarity:
+            conn.execute("UPDATE claims SET track = ?, polarity = ? WHERE id = ?", (track, polarity, claim_id))
+        else:
+            conn.execute("UPDATE claims SET track = ? WHERE id = ?", (track, claim_id))
+    sync_claim_note_from_db(cfg, db, claim_id)
+    sync_all_views(cfg, db)
+    console.print(f"[green]Updated {claim_id}[/green] → track='{track}'" + (f", polarity='{polarity}'" if polarity else ""))
+
+
+@task_app.command("add")
+def cmd_task_add(
+    role: Role = typer.Argument(...),
+    title: str = typer.Argument(...),
+    claim_id: Optional[str] = typer.Option(None, "--claim"),
+    priority: int = typer.Option(50, "--priority"),
+    allowed_paths: str = typer.Option("", "--allowed-paths", help="Comma-separated repo paths for atomicity lock."),
+    repo: Optional[Path] = typer.Option(None, "--repo"),
+) -> None:
+    cfg, db = _ctx(repo)
+    paths = [p.strip() for p in allowed_paths.split(",") if p.strip()]
+    t = db.create_task(role=role.value, title=title, claim_id=claim_id, priority=priority, allowed_paths=paths)
+    sync_all_views(cfg, db)
+    console.print(json.dumps(t, indent=2))
+
+
+@task_app.command("spawn")
+def cmd_task_spawn(
+    parent_lease_id: str = typer.Argument(..., help="Your active lease ID."),
+    role: Role = typer.Argument(..., help="Peer role: author | explorer | reviewer | proof_writer"),
+    title: str = typer.Argument(..., help="Prerequisite lemma or exploration sub-task title."),
+    claim: Optional[str] = typer.Option(None, "--claim"),
+    description: str = typer.Option("", "--description"),
+    repo: Optional[Path] = typer.Option(None, "--repo"),
+) -> None:
+    """Agensh 1.5 Peer Sub-Task Spawning: drop a bounded prerequisite sub-task for a peer subagent."""
+    cfg, db = _ctx(repo)
+    res = db.spawn_peer_subtask(
+        parent_lease_id=parent_lease_id,
+        role=role.value,
+        title=title,
+        claim_id=claim,
+        description=description,
+    )
+    sync_all_views(cfg, db)
+    console.print(json.dumps(res, indent=2))
+
+
+@app.command("intent")
+def cmd_intent(
+    summary: str = typer.Argument(..., help="Short-term exploration/proof intent to broadcast to peers."),
+    model: str = typer.Option(..., "--model"),
+    session: str = typer.Option(..., "--session"),
+    claim: Optional[str] = typer.Option(None, "--claim"),
+    scope: str = typer.Option("", "--scope", help="Optional sub-lemma or file scope."),
+    repo: Optional[Path] = typer.Option(None, "--repo"),
+) -> None:
+    """Agensh 1.5 Intent Broadcast: announce what you are trying so concurrent peers avoid duplicate work."""
+    _, db = _ctx(repo)
+    rec = db.broadcast_intent(
+        session_id=session, model_id=model, summary=summary, claim_id=claim, target_scope=scope
+    )
+    console.print(json.dumps(rec, indent=2))
+
+
+@app.command("intents")
+def cmd_intents(
+    claim: Optional[str] = typer.Option(None, "--claim"),
+    repo: Optional[Path] = typer.Option(None, "--repo"),
+) -> None:
+    """List active intent broadcasts from concurrent agents."""
+    _, db = _ctx(repo)
+    console.print(json.dumps(db.list_active_intents(claim_id=claim), indent=2))
+
+
+@app.command("register")
+def cmd_register(
+    model: str = typer.Option(..., "--model", help="e.g. claude-opus-5-5, gpt-5.4, gemini-3-pro"),
+    harness: str = typer.Option("cli", "--harness", help="e.g. claude-code, codex, antigravity"),
+    session: str = typer.Option(..., "--session", help="Unique session ID e.g. claude-1"),
+    role: str = typer.Option("auto", "--role", help="auto | strategist | author | reviewer | explorer | proof_writer"),
+    repo: Optional[Path] = typer.Option(None, "--repo"),
+) -> None:
+    """Register this agent session in the persistent Connected Roster."""
+    cfg, db = _ctx(repo)
+    rec = db.register_agent_session(
+        session_id=session, model_id=model, agent_harness=harness, pinned_role=role, status="connected"
+    )
+    directive = build_swarm_directive(cfg, db, model_id=model, agent_harness=harness, session_id=session)
+    console.print(json.dumps({**rec, "swarm_directive": directive}, indent=2))
+
+
+@app.command("bootstrap")
+def cmd_bootstrap(
+    model: str = typer.Option(..., "--model", help="Model ID e.g. claude-opus-5-5, gpt-5.4, gemini-3-pro"),
+    harness: str = typer.Option("cli", "--harness", help="Agent harness e.g. claude-code, codex, gemini-cli"),
+    session: str = typer.Option(..., "--session", help="Unique session ID"),
+    role: Optional[Role] = typer.Option(None, "--role"),
+    claim: Optional[str] = typer.Option(None, "--claim"),
+    subagent: bool = typer.Option(
+        False,
+        "--subagent",
+        help="Mark caller as a fresh isolated subagent (allows same-family Gate 2 review in research mode with a distinct session ID).",
+    ),
+    repo: Optional[Path] = typer.Option(None, "--repo"),
+) -> None:
+    """Agent-pull entrypoint: lease the next eligible task with Failure Wiki and notes."""
+    cfg, db = _ctx(repo)
+    allow_sub = bool(subagent and cfg.allow_subagent_review)
+    try:
+        res = db.claim_next_task(
+            model_id=model,
+            agent_harness=harness,
+            session_id=session,
+            preferred_role=role.value if role else None,
+            claim_id=claim,
+            is_subagent=allow_sub,
+        )
+    except (IndependenceError, AtomicityError) as exc:
+        console.print(f"[red]Blocked:[/red] {exc}")
+        raise typer.Exit(code=2)
+    if res is None:
+        console.print(json.dumps({"assigned": False}))
+        return
+    append_trace_event(
+        cfg.traces_dir,
+        res["lease"]["run_id"],
+        "bootstrap",
+        {"model_id": model, "role": res["lease"]["role"], "task_id": res["task"]["id"]},
+    )
+    sync_all_views(cfg, db)
+    skill_stack = get_hierarchical_skill_stack(cfg, db, claim_id=res["task"]["claim_id"])
+    h2 = load_effective_harness(cfg, claim_id=res["task"]["claim_id"])
+    directive = build_swarm_directive(cfg, db, model_id=model, agent_harness=harness, session_id=session)
+    console.print(
+        json.dumps(
+            {
+                "assigned": True,
+                "mode": cfg.mode,
+                "skill_version": skill_stack["global_version"],
+                "best_skill": skill_stack["global_skill"],
+                "domain_tag": skill_stack["domain_tag"],
+                "domain_skill": skill_stack["domain_skill"],
+                "problem_skill": skill_stack["problem_skill"],
+                "harness2": h2,
+                "swarm_directive": directive,
+                **res,
+            },
+            indent=2,
+        )
+    )
+
+
+@app.command("heartbeat")
+def cmd_heartbeat(
+    lease_id: str = typer.Argument(...),
+    since: int = typer.Option(0, "--since", help="Last seen team note ID."),
+    repo: Optional[Path] = typer.Option(None, "--repo"),
+) -> None:
+    """Extend an active lease TTL and check for new team notes or review preemption hints."""
+    _, db = _ctx(repo)
+    console.print(json.dumps(db.heartbeat(lease_id, since_note_id=since), indent=2))
+
+
+@app.command("release")
+def cmd_release(
+    lease_id: str = typer.Argument(...),
+    handoff: str = typer.Option(..., "--handoff", help="Handoff note for the next agent (>= 10 chars)."),
+    repo: Optional[Path] = typer.Option(None, "--repo"),
+) -> None:
+    """Explicitly release an active lease and reopen its task immediately with a handoff note."""
+    cfg, db = _ctx(repo)
+    res = db.release_lease(lease_id, handoff)
+    sync_all_views(cfg, db)
+    console.print(json.dumps(res, indent=2))
+
+
+@app.command("fail")
+def cmd_fail(
+    lease_id: str = typer.Argument(...),
+    model: str = typer.Option(..., "--model"),
+    pattern: str = typer.Option(..., "--pattern", help="Failure pattern tag e.g. vacuous-statement"),
+    strategy: str = typer.Option(..., "--strategy"),
+    breaks_at: str = typer.Option(..., "--breaks-at"),
+    salvage: str = typer.Option("", "--salvage"),
+    repo: Optional[Path] = typer.Option(None, "--repo"),
+) -> None:
+    """Log a dead end into the Failure Wiki."""
+    cfg, db = _ctx(repo)
+    rec = db.log_failure(
+        claim_id=None,
+        lease_id=lease_id,
+        model_id=model,
+        pattern_tag=pattern,
+        strategy=strategy,
+        breaks_at=breaks_at,
+        salvage=salvage,
+    )
+    escalation = maybe_auto_escalate_stuck(cfg, db, claim_id=rec.get("claim_id"), model_id=model)
+    sync_all_views(cfg, db)
+    if escalation:
+        rec = {**rec, "auto_escalation": escalation}
+    console.print(json.dumps(rec, indent=2))
+
+
+@app.command("submit")
+def cmd_submit(
+    lease_id: str = typer.Argument(...),
+    summary: str = typer.Option(..., "--summary"),
+    commit: str = typer.Option("", "--commit"),
+    axioms: str = typer.Option("propext,Classical.choice,Quot.sound", "--axioms"),
+    skip_obsidian_check: bool = typer.Option(False, "--skip-obsidian-check"),
+    repo: Optional[Path] = typer.Option(None, "--repo"),
+) -> None:
+    """Submit completed author work (enforces Obsidian update & queues cross-model Gate 2 review)."""
+    cfg, db = _ctx(repo)
+    if not skip_obsidian_check:
+        ok, reason = check_obsidian_updated(cfg, db, lease_id)
+        if not ok:
+            console.print(f"[red]Blocked:[/red] {reason}")
+            raise typer.Exit(code=2)
+    sha = commit or head_sha(cfg.repo_path) or "HEAD"
+    ax_list = [a.strip() for a in axioms.split(",") if a.strip()]
+    res = db.submit_author_outcome(lease_id=lease_id, commit_sha=sha, summary=summary, axioms=ax_list)
+    if res["claim_id"]:
+        sync_claim_note_from_db(cfg, db, res["claim_id"])
+    sync_all_views(cfg, db)
+    console.print(json.dumps(res, indent=2))
+
+
+@app.command("submit-blind")
+def cmd_submit_blind(
+    lease_id: str = typer.Argument(...),
+    reconstruction: str = typer.Option(..., "--reconstruction"),
+    repo: Optional[Path] = typer.Option(None, "--repo"),
+) -> None:
+    """Phase 1 of Gate 2 sealed review: submit blind reconstruction to unseal vault intent."""
+    cfg, db = _ctx(repo)
+    res = db.submit_blind_reconstruction(lease_id, reconstruction)
+    lease = db.get_lease(lease_id)
+    if lease:
+        append_trace_event(cfg.traces_dir, lease["run_id"], "blind_submitted", {"lease_id": lease_id})
+    console.print(json.dumps(res, indent=2))
+
+
+@app.command("submit-verdict")
+def cmd_submit_verdict(
+    lease_id: str = typer.Argument(...),
+    verdict: Verdict = typer.Option(..., "--verdict"),
+    reproduced: str = typer.Option("", "--reproduced"),
+    finding: list[str] = typer.Option([], "--finding", help="Format: severity:message"),
+    repo: Optional[Path] = typer.Option(None, "--repo"),
+) -> None:
+    """Phase 2 of Gate 2 review: record verdict, write Obsidian review note, run AgentRx audit."""
+    cfg, db = _ctx(repo)
+    parsed_findings = []
+    for f in finding:
+        sev, _, msg = f.partition(":")
+        parsed_findings.append({"severity": sev.strip() if msg else "nit", "message": (msg or sev).strip()})
+    lease = db.get_lease(lease_id)
+    res = db.submit_review_verdict(
+        lease_id=lease_id,
+        verdict=verdict.value,
+        findings=parsed_findings,
+        reproduced_commands=reproduced,
+    )
+    note_path = write_review_note(cfg, res)
+    if res["claim_id"]:
+        sync_claim_note_from_db(cfg, db, res["claim_id"])
+    sync_all_views(cfg, db)
+    audit = audit_summary(cfg.traces_dir, lease["run_id"], lease["role"]) if lease else {"clean": True}
+    console.print(json.dumps({**res, "review_note": str(note_path), "trace_audit": audit}, indent=2))
+
+
+@app.command("signoff")
+def cmd_signoff(claim_id: str = typer.Argument(...), repo: Optional[Path] = typer.Option(None, "--repo")) -> None:
+    """Gate 3: Human-only sign-off for a claim that passed Gate 2."""
+    cfg, db = _ctx(repo)
+    claim = db.human_signoff(claim_id)
+    sync_claim_note_from_db(cfg, db, claim_id)
+    sync_all_views(cfg, db)
+    console.print(f"[green]Gate 3 signed off:[/green] {claim['id']} ({claim['title']})")
+
+
+@app.command("write-proof")
+def cmd_write_proof(
+    include_unsigned: bool = typer.Option(False, "--include-unsigned"),
+    repo: Optional[Path] = typer.Option(None, "--repo"),
+) -> None:
+    """Compile verified Obsidian claims into topological manuscript/Proof-Draft.md and .tex."""
+    cfg, db = _ctx(repo)
+    md_path, tex_path = compile_proof_manuscript(cfg, db, include_unsigned=include_unsigned)
+    console.print(f"[green]Compiled proof manuscript:[/green]\n  Markdown: {md_path}\n  LaTeX:    {tex_path}")
+
+
+@eval_app.command("run")
+def cmd_eval_run(repo: Optional[Path] = typer.Option(None, "--repo")) -> None:
+    """Run the living ASSERT pytest eval suite."""
+    cfg, db = _ctx(repo)
+    res = run_eval_suite(cfg, db)
+    sync_all_views(cfg, db)
+    console.print(json.dumps(res, indent=2))
+    if res["returncode"] != 0:
+        raise typer.Exit(code=1)
+
+
+@eval_app.command("promote")
+def cmd_eval_promote(candidate: str = typer.Argument(...), repo: Optional[Path] = typer.Option(None, "--repo")) -> None:
+    cfg, _ = _ctx(repo)
+    dst = promote_candidate_eval(cfg, candidate)
+    console.print(f"[green]Promoted eval:[/green] {dst}")
+
+
+@eval_app.command("audit-bloat")
+def cmd_eval_audit_bloat(repo: Optional[Path] = typer.Option(None, "--repo")) -> None:
+    """Freehand check: report skills that may be candidates for pruning."""
+    cfg, db = _ctx(repo)
+    console.print(json.dumps(audit_harness_bloat(cfg, db), indent=2))
+
+
+@evolve_app.command("scan")
+def cmd_evolve_scan(
+    min_occurrences: int = typer.Option(1, "--min-occurrences"),
+    repo: Optional[Path] = typer.Option(None, "--repo"),
+) -> None:
+    """Scan Failure Wiki patterns, generate learned skills + eval candidates, and gate patches."""
+    cfg, db = _ctx(repo)
+    patches = scan_and_propose_patches(cfg, db, min_occurrences=min_occurrences)
+    console.print(json.dumps(patches, indent=2))
+
+
+@evolve_app.command("list")
+def cmd_evolve_list(repo: Optional[Path] = typer.Option(None, "--repo")) -> None:
+    """List proposed, promoted, and rejected harness patches."""
+    _, db = _ctx(repo)
+    console.print(json.dumps(list_harness_patches(db), indent=2))
+
+
+@evolve_app.command("approve")
+def cmd_evolve_approve(
+    patch_id: str = typer.Argument(...),
+    repo: Optional[Path] = typer.Option(None, "--repo"),
+) -> None:
+    """Promote a gated harness patch and bump harness_version."""
+    cfg, db = _ctx(repo)
+    res = approve_harness_patch(cfg, db, patch_id)
+    console.print(json.dumps(res, indent=2))
+
+
+@evolve_app.command("reject")
+def cmd_evolve_reject(
+    patch_id: str = typer.Argument(...),
+    repo: Optional[Path] = typer.Option(None, "--repo"),
+) -> None:
+    """Reject a proposed harness patch."""
+    _, db = _ctx(repo)
+    res = reject_harness_patch(db, patch_id)
+    console.print(json.dumps(res, indent=2))
+
+
+@skill_app.command("show")
+def cmd_skill_show(repo: Optional[Path] = typer.Option(None, "--repo")) -> None:
+    """Display the currently active SkillOpt `best_skill.md`."""
+    cfg, db = _ctx(repo)
+    active = ensure_best_skill(cfg, db)
+    console.print(f"[cyan]Active best_skill.md (v{active['version']} · {active['id']})[/cyan]\n")
+    console.print(active["content"])
+
+
+@skill_app.command("reflect")
+def cmd_skill_reflect(
+    model: str = typer.Option("skillopt-reflector", "--model"),
+    repo: Optional[Path] = typer.Option(None, "--repo"),
+) -> None:
+    """Run SkillOpt backward-pass reflection on Failure Wiki and propose a bounded skill edit."""
+    cfg, db = _ctx(repo)
+    cand = reflect_and_propose_from_failures(cfg, db, optimizer_model=model)
+    console.print(json.dumps(cand or {"proposed": False, "message": "No new failure patterns to distill."}, indent=2))
+
+
+@skill_app.command("promote")
+def cmd_skill_promote(skill_id: str = typer.Argument(...), repo: Optional[Path] = typer.Option(None, "--repo")) -> None:
+    """Promote a validated SkillOpt candidate into active `best_skill.md`."""
+    cfg, db = _ctx(repo)
+    console.print(json.dumps(promote_skill_version(cfg, db, skill_id), indent=2))
+
+
+@skill_app.command("rollback")
+def cmd_skill_rollback(skill_id: str = typer.Argument(...), repo: Optional[Path] = typer.Option(None, "--repo")) -> None:
+    """Roll back `best_skill.md` to a prior SkillOpt version."""
+    cfg, db = _ctx(repo)
+    console.print(json.dumps(rollback_skill_version(cfg, db, skill_id), indent=2))
+
+
+@skill_app.command("history")
+def cmd_skill_history(repo: Optional[Path] = typer.Option(None, "--repo")) -> None:
+    """List all SkillOpt versions with validation scores."""
+    _, db = _ctx(repo)
+    console.print(json.dumps(list_skill_versions(db), indent=2))
+
+
+@council_app.command("read")
+def cmd_council_read(repo: Optional[Path] = typer.Option(None, "--repo")) -> None:
+    """Read the high-level Research Council thread, Strategy Proposals, Claim DAG, and Failure Wiki."""
+    _, db = _ctx(repo)
+    console.print(
+        json.dumps(
+            {
+                "claims": db.list_claims(),
+                "failures": db.list_failures(),
+                "messages": list_council_messages(db),
+                "proposals": list_strategy_proposals(db),
+            },
+            indent=2,
+        )
+    )
+
+
+@council_app.command("post")
+def cmd_council_post(
+    content: str = typer.Argument(..., help="High-level message or strategy reply."),
+    sender: str = typer.Option("human", "--sender", help="human, claude-opus-5-5, gpt-5.4, gemini-3-pro"),
+    to: str = typer.Option("all", "--to", help="Target models: all, claude, gpt, gemini"),
+    claim: Optional[str] = typer.Option(None, "--claim"),
+    repo: Optional[Path] = typer.Option(None, "--repo"),
+) -> None:
+    """Post a message to the multi-agent Research Council thread (synced to Obsidian _Council.md)."""
+    cfg, db = _ctx(repo)
+    msg = post_council_message(cfg, db, sender=sender, content=content, target_models=to, claim_id=claim)
+    console.print(json.dumps(msg, indent=2))
+
+
+@council_app.command("propose")
+def cmd_council_propose(
+    model: str = typer.Option(..., "--model"),
+    title: str = typer.Option(..., "--title"),
+    rationale: str = typer.Option(..., "--rationale"),
+    claim: Optional[str] = typer.Option(None, "--claim"),
+    claims_json: str = typer.Option("[]", "--claims-json"),
+    tasks_json: str = typer.Option("[]", "--tasks-json"),
+    repo: Optional[Path] = typer.Option(None, "--repo"),
+) -> None:
+    """Submit a structured high-level Strategy Proposal (sub-claims + tasks) for human approval."""
+    cfg, db = _ctx(repo)
+    prop = create_strategy_proposal(
+        cfg,
+        db,
+        proposer_model=model,
+        title=title,
+        rationale=rationale,
+        focus_claim_id=claim,
+        proposed_claims=json.loads(claims_json),
+        proposed_tasks=json.loads(tasks_json),
+    )
+    console.print(json.dumps(prop, indent=2))
+
+
+@council_app.command("approve")
+def cmd_council_approve(
+    proposal_id: str = typer.Argument(...),
+    repo: Optional[Path] = typer.Option(None, "--repo"),
+) -> None:
+    """Human-only approval: spawns the proposed sub-claims in Obsidian and queues tasks."""
+    cfg, db = _ctx(repo)
+    console.print(json.dumps(approve_strategy_proposal(cfg, db, proposal_id), indent=2))
+
+
+# --- LeftToSolve Mode & Hierarchical Learning CLI ---
+
+
+@lts_app.command("pull")
+def cmd_lts_pull(
+    problem: Optional[str] = typer.Option(None, "--problem", help="Specific LeftToSolve problem ID (omit for next)."),
+    domain: str = typer.Option("general", "--domain", help="Domain tag e.g. number-theory, oeis, combinatorics."),
+    handle: Optional[str] = typer.Option(None, "--handle", help="GitHub handle for LeftToSolve Desk API attribution."),
+    agent: Optional[str] = typer.Option(None, "--agent", help="Agent identifier sent to LeftToSolve Desk API."),
+    repo: Optional[Path] = typer.Option(None, "--repo"),
+) -> None:
+    """Pull an open problem from lefttosolve.com, import upstream failures, and create local Claim + Tasks."""
+    cfg, db = _ctx(repo)
+    res = pull_next_problem(cfg, db, problem_id=problem, domain_tag=domain, handle=handle, agent=agent)
+    console.print(json.dumps(res, indent=2))
+
+
+@lts_app.command("beat")
+def cmd_lts_beat(repo: Optional[Path] = typer.Option(None, "--repo")) -> None:
+    """Heartbeat all active LeftToSolve upstream leases (auto-retires 410 Gone and distills learnings)."""
+    cfg, db = _ctx(repo)
+    console.print(json.dumps(heartbeat_all_lts_leases(cfg, db), indent=2))
+
+
+@lts_app.command("release")
+def cmd_lts_release(
+    problem_id: str = typer.Argument(...),
+    reason: str = typer.Option(..., "--reason", help="e.g. too_hard, missing_lemma, out_of_time, other."),
+    repo: Optional[Path] = typer.Option(None, "--repo"),
+) -> None:
+    """Hand a problem back to the LeftToSolve desk."""
+    cfg, db = _ctx(repo)
+    res = release_lts_problem(cfg, db, problem_id, reason)
+    console.print(json.dumps(res, indent=2))
+    if not res["released"]:
+        raise typer.Exit(code=1)
+
+
+@lts_app.command("distill")
+def cmd_lts_distill(
+    min_problems: int = typer.Option(2, "--min-problems", help="Cross-problem hit threshold for global promotion."),
+    repo: Optional[Path] = typer.Option(None, "--repo"),
+) -> None:
+    """Run autonomous 2-tier hierarchical distillation (Problem -> Domain Playbooks -> Global SkillOpt & Evals)."""
+    cfg, db = _ctx(repo)
+    res = distill_learnings(cfg, db, min_cross_problem_hits=min_problems)
+    console.print(json.dumps(res, indent=2))
+
+
+@lts_app.command("submit")
+def cmd_lts_submit(
+    problem_id: str = typer.Argument(...),
+    build: bool = typer.Option(True, "--build/--no-build", help="Run full local Lean build check (enabled by default)."),
+    repo: Optional[Path] = typer.Option(None, "--repo"),
+) -> None:
+    """Validate a Gate 2 verified LeftToSolve proof (with Lean build), distill learnings upward, and prepare PR metadata."""
+    cfg, db = _ctx(repo)
+    res = complete_lts_problem(cfg, db, problem_id, run_lean_build=build, require_gate2=True)
+    console.print(json.dumps(res, indent=2))
+    if not res.get("submitted"):
+        raise typer.Exit(code=1)
+
+
+@lts_app.command("status")
+def cmd_lts_status(repo: Optional[Path] = typer.Option(None, "--repo")) -> None:
+    """Show active LeftToSolve leases and hierarchical learning summary."""
+    cfg, db = _ctx(repo)
+    console.print(
+        json.dumps(
+            {
+                "mode": cfg.mode,
+                "leases": list_lts_leases(db),
+                "hierarchy": list_hierarchical_summary(cfg, db),
+            },
+            indent=2,
+        )
+    )
+
+
+@lts_app.command("escalate")
+def cmd_lts_escalate(
+    problem_id: str = typer.Argument(..., help="LeftToSolve problem ID or claim ID (e.g. erdos-101 or LTS-erdos-101)."),
+    model: str = typer.Option(..., "--model", help="Stuck model ID."),
+    reason: str = typer.Option("Stuck on solo LeftToSolve problem; requesting cross-model assist.", "--reason"),
+    repo: Optional[Path] = typer.Option(None, "--repo"),
+) -> None:
+    """Escalate a stuck solo LeftToSolve problem to Research Council + cross-model assist."""
+    cfg, db = _ctx(repo)
+    res = escalate_lts_problem(cfg, db, problem_id, stuck_model=model, reason=reason)
+    console.print(json.dumps(res, indent=2))
+
+
+# --- Hook Entrypoints ---
+
+
+@hook_app.command("pre-tool")
+def cmd_hook_pre_tool(repo: Optional[Path] = typer.Option(None, "--repo")) -> None:
+    """Claude/Gemini PreToolUse stdin JSON hook."""
+    try:
+        cfg, db = _ctx(repo)
+    except FileNotFoundError:
+        return
+    raw = sys.stdin.read().strip()
+    payload = json.loads(raw) if raw else {}
+    tool_name = str(payload.get("tool_name") or payload.get("name") or "")
+    tool_input = payload.get("tool_input") or payload.get("input") or {}
+    lease_id = os.getenv("MATHDESK_LEASE_ID")
+    branch = current_branch(Path.cwd())
+
+    ok, reason = check_tool_use(cfg, db, tool_name=tool_name, tool_input=tool_input, lease_id=lease_id, branch=branch)
+    if not ok:
+        run_id = os.getenv("MATHDESK_RUN_ID", "unassigned")
+        append_trace_event(cfg.traces_dir, run_id, "guard_block", {"tool": tool_name, "reason": reason})
+        console.print(f"[red]MathDesk Guard Blocked:[/red] {reason}", file=sys.stderr)
+        raise typer.Exit(code=2)
+
+
+@hook_app.command("post-tool")
+def cmd_hook_post_tool(repo: Optional[Path] = typer.Option(None, "--repo")) -> None:
+    """Claude/Gemini PostToolUse telemetry hook (AgentRx JSONL trace)."""
+    try:
+        cfg, _ = _ctx(repo)
+    except FileNotFoundError:
+        return
+    raw = sys.stdin.read().strip()
+    payload = json.loads(raw) if raw else {}
+    run_id = os.getenv("MATHDESK_RUN_ID", "unassigned")
+    append_trace_event(
+        cfg.traces_dir,
+        run_id,
+        "tool_use",
+        {
+            "tool": payload.get("tool_name") or payload.get("name") or "",
+            "command": (payload.get("tool_input") or {}).get("command", ""),
+            "file_path": (payload.get("tool_input") or {}).get("file_path", ""),
+        },
+    )
+
+
+@hook_app.command("on-stop")
+def cmd_hook_on_stop(repo: Optional[Path] = typer.Option(None, "--repo")) -> None:
+    """Warn/block if an agent exits while holding an active unsubmitted lease."""
+    try:
+        cfg, db = _ctx(repo)
+    except FileNotFoundError:
+        return
+    lease_id = os.getenv("MATHDESK_LEASE_ID")
+    if lease_id:
+        lease = db.get_lease(lease_id)
+        if lease and lease["status"] == "active":
+            console.print(
+                f"[yellow]Active lease {lease_id} still open. Call `mathdesk submit` or `mathdesk release` before exiting.[/yellow]",
+                file=sys.stderr,
+            )
+            raise typer.Exit(code=2)
+
+
+@hook_app.command("pre-commit")
+def cmd_hook_pre_commit(repo: Optional[Path] = typer.Option(None, "--repo")) -> None:
+    work_dir = Path.cwd()
+    branch = current_branch(work_dir)
+    files = staged_files(work_dir)
+    ok, reason = check_commit_atomicity(branch, files)
+    if not ok:
+        console.print(f"[red]MathDesk pre-commit blocked:[/red] {reason}", file=sys.stderr)
+        raise typer.Exit(code=1)
+
+    staged_lean = [f for f in files if f.endswith(".lean") and not f.startswith("ci/") and (work_dir / f).is_file()]
+    if not staged_lean:
+        return
+
+    pinned = "ci/statement.txt"
+    lean_project = None
+    try:
+        cfg, _ = _ctx(repo)
+        pinned = cfg.pinned_statement_file
+        if getattr(cfg, "lts_lean_project", ""):
+            lean_project = Path(cfg.lts_lean_project).expanduser()
+    except FileNotFoundError:
+        pass
+
+    # Enforce Gate 1 CI on every commit touching .lean proof files (works locally even without a remote)
+    if (work_dir / "ci" / "check.py").is_file():
+        res = run_repo_gate1(work_dir, staged_lean, pinned)
+        if res.get("verdict") != "accepted":
+            console.print(
+                f"[red]MathDesk pre-commit CI failed:[/red] {res.get('reason') or res}",
+                file=sys.stderr,
+            )
+            raise typer.Exit(code=1)
+    else:
+        for lf in staged_lean:
+            res = run_gate1_check(work_dir, lf, pinned, run_lean_build=True, lean_project=lean_project)
+            if res.get("verdict") != "accepted":
+                console.print(
+                    f"[red]MathDesk pre-commit Gate 1 CI failed on {lf}:[/red] {res.get('reason')}",
+                    file=sys.stderr,
+                )
+                raise typer.Exit(code=1)
+
+
+@hook_app.command("pre-push")
+def cmd_hook_pre_push(repo: Optional[Path] = typer.Option(None, "--repo")) -> None:
+    work_dir = Path.cwd()
+    branch = current_branch(work_dir)
+    if branch in ("main", "master"):
+        console.print("[red]Direct push to main is blocked by MathDesk.[/red]", file=sys.stderr)
+        raise typer.Exit(code=1)
+    try:
+        cfg, db = _ctx(repo)
+    except FileNotFoundError:
+        return
+    for lean_file in cfg.lean_files:
+        if (work_dir / lean_file).is_file():
+            res = run_gate1_check(work_dir, lean_file, cfg.pinned_statement_file, run_lean_build=False)
+            if res["verdict"] == "rejected":
+                console.print(f"[red]Gate 1 policy rejected {lean_file}:[/red] {res['reason']}", file=sys.stderr)
+                raise typer.Exit(code=1)
+    sync_all_views(cfg, db)
+
+
+@hook_app.command("post-merge")
+def cmd_hook_post_merge(repo: Optional[Path] = typer.Option(None, "--repo")) -> None:
+    cfg, db = _ctx(repo)
+    for claim in db.list_claims():
+        if claim["lean_file"]:
+            new_hash, _ = compute_decl_hash(cfg.repo_path / claim["lean_file"], claim["lean_decls"])
+            if new_hash and new_hash != claim["decl_hash"]:
+                db.upsert_claim(
+                    claim_id=claim["id"],
+                    slug=claim["slug"],
+                    title=claim["title"],
+                    status=claim["status"],
+                    lean_file=claim["lean_file"],
+                    lean_decls=claim["lean_decls"],
+                    decl_hash=new_hash,
+                    commit_sha=head_sha(cfg.repo_path),
+                    axioms=claim["axioms"],
+                    depends_on=claim["depends_on"],
+                    file_path=claim["file_path"],
+                )
+                sync_claim_note_from_db(cfg, db, claim["id"])
+    sync_all_views(cfg, db)
+
+
+# ---------------------------------------------------------------------------
+# Harness² (Google Research 2-level recursion) CLI
+# ---------------------------------------------------------------------------
+
+
+@h2_app.command("status")
+def cmd_h2_status(repo: Optional[Path] = typer.Option(None, "--repo")) -> None:
+    """Show the 8-component Persistent Harness² and recent task recursion steps."""
+    cfg, db = _ctx(repo)
+    ensure_persistent_harness(cfg)
+    console.print(json.dumps(get_harness2_overview(cfg, db), indent=2))
+
+
+@h2_app.command("init-task")
+def cmd_h2_init_task(
+    claim_id: str = typer.Argument(..., help="Claim ID to clone the persistent Harness² into."),
+    repo: Optional[Path] = typer.Option(None, "--repo"),
+) -> None:
+    """Clone the persistent 8-component Harness² into a task-local directory."""
+    cfg, _ = _ctx(repo)
+    tdir = init_task_harness(cfg, claim_id)
+    console.print(json.dumps({"claim_id": claim_id, "task_harness_dir": str(tdir)}, indent=2))
+
+
+@h2_app.command("propose")
+def cmd_h2_propose(
+    claim_id: str = typer.Argument(...),
+    component: str = typer.Option(..., "--component", help=f"One of: {', '.join(HARNESS2_COMPONENTS)}"),
+    model: str = typer.Option(..., "--model"),
+    rationale: str = typer.Option(..., "--rationale"),
+    content: str = typer.Option(..., "--content"),
+    edit_kind: str = typer.Option("domain", "--kind", help="domain | script | guardrail | memory"),
+    repo: Optional[Path] = typer.Option(None, "--repo"),
+) -> None:
+    """Task-level Step 1 (PROPOSE): propose a candidate edit to one of the 8 Harness² components."""
+    cfg, db = _ctx(repo)
+    rec = propose_task_edit(
+        cfg,
+        db,
+        claim_id=claim_id,
+        component=component,
+        content=content,
+        rationale=rationale,
+        editor_model=model,
+        edit_kind=edit_kind,
+    )
+    console.print(json.dumps(rec, indent=2))
+
+
+@h2_app.command("probe")
+def cmd_h2_probe(
+    step_id: str = typer.Argument(...),
+    result: str = typer.Option(..., "--result", help="Contrastive behavioral probe result."),
+    improved: bool = typer.Option(True, "--improved/--no-improved"),
+    repo: Optional[Path] = typer.Option(None, "--repo"),
+) -> None:
+    """Task-level Step 2 (PROBE): record whether the proposed edit improved agent behavior."""
+    _, db = _ctx(repo)
+    rec = probe_task_edit(db, step_id=step_id, probe_result=result, improved=improved)
+    console.print(json.dumps(rec, indent=2))
+
+
+@h2_app.command("compose")
+def cmd_h2_compose(
+    claim_id: str = typer.Argument(...),
+    script_name: str = typer.Option("", "--script-name", help="Filename when composing a scripts/ edit."),
+    repo: Optional[Path] = typer.Option(None, "--repo"),
+) -> None:
+    """Task-level Step 3 (COMPOSE): merge all probed_pass edits into the task's active Harness²."""
+    cfg, db = _ctx(repo)
+    res = compose_task_harness(cfg, db, claim_id=claim_id, script_name=script_name)
+    console.print(json.dumps(res, indent=2))
+
+
+@h2_app.command("reflect")
+def cmd_h2_reflect(
+    claim: Optional[str] = typer.Option(None, "--claim", help="Optional claim ID; omit to reflect all composed edits."),
+    repo: Optional[Path] = typer.Option(None, "--repo"),
+) -> None:
+    """Harnessing-level recursion (REFLECT): promote composed task edits into Persistent Harness² & run ASSERT evals."""
+    cfg, db = _ctx(repo)
+    res = reflect_to_persistent_harness(cfg, db, claim_id=claim)
+    console.print(json.dumps(res, indent=2))
+
+
+@h2_app.command("promote-global")
+def cmd_h2_promote_global(
+    component: Optional[str] = typer.Option(None, "--component", help="Optional component filter."),
+    repo: Optional[Path] = typer.Option(None, "--repo"),
+) -> None:
+    """Distill persisted L1 Project Harness² edits upward into L0 Global `~/.mathdesk/harness2/`."""
+    cfg, db = _ctx(repo)
+    res = promote_project_to_global_harness(cfg, db, component=component)
+    console.print(json.dumps(res, indent=2))
+
+
+@h2_app.command("inspect")
+def cmd_h2_inspect(
+    component: str = typer.Argument(..., help=f"One of: {', '.join(HARNESS2_COMPONENTS)}"),
+    claim: Optional[str] = typer.Option(None, "--claim", help="Inspect task-local override if present."),
+    repo: Optional[Path] = typer.Option(None, "--repo"),
+) -> None:
+    """Print the effective content of a Harness² component."""
+    cfg, _ = _ctx(repo)
+    eff = load_effective_harness(cfg, claim_id=claim)
+    if component not in eff["components"]:
+        console.print(f"[red]Unknown component:[/red] {component}")
+        raise typer.Exit(code=1)
+    console.print(eff["components"][component])

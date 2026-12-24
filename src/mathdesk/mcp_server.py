@@ -1,0 +1,361 @@
+"""FastMCP server exposing MathDesk's agent-pull protocol to GPT, Claude, and Gemini."""
+
+from __future__ import annotations
+
+from pathlib import Path
+from typing import Any
+
+from mcp.server.fastmcp import FastMCP
+
+from mathdesk.bridges.lefttosolve import escalate_lts_problem, maybe_auto_escalate_stuck
+from mathdesk.config import load_config
+from mathdesk.db import DeskDB
+from mathdesk.hooks.guard import check_obsidian_updated
+from mathdesk.hooks.tracer import append_trace_event
+from mathdesk.learning.auditor import audit_summary
+from mathdesk.learning.evals import run_eval_suite
+from mathdesk.learning.harness2 import (
+    build_swarm_directive,
+    compose_task_harness,
+    load_effective_harness,
+    probe_task_edit,
+    propose_task_edit,
+    reflect_to_persistent_harness,
+)
+from mathdesk.learning.hierarchy import distill_learnings, get_hierarchical_skill_stack
+from mathdesk.learning.skillopt import ensure_best_skill
+from mathdesk.learning.strategist import (
+    create_strategy_proposal,
+    list_council_messages,
+    list_strategy_proposals,
+    post_council_message,
+)
+from mathdesk.vault import sync_all_views, sync_claim_note_from_db, write_review_note
+
+
+def build_mcp_server(repo_root: Path | None = None) -> FastMCP:
+    cfg = load_config(repo_root)
+    db = DeskDB(cfg.db_path, strict_cross_model=cfg.strict_cross_model_review)
+    mcp = FastMCP(f"mathdesk-{cfg.project_slug}")
+
+    @mcp.tool()
+    def register_agent(
+        session_id: str,
+        model_id: str,
+        agent_harness: str,
+        pinned_role: str = "auto",
+    ) -> dict[str, Any]:
+        """Register a connected agent session and persist its role assignment in DeskDB."""
+        rec = db.register_agent_session(
+            session_id=session_id,
+            model_id=model_id,
+            agent_harness=agent_harness,
+            pinned_role=pinned_role,
+        )
+        directive = build_swarm_directive(
+            cfg, db, model_id=model_id, agent_harness=agent_harness, session_id=session_id
+        )
+        return {**rec, "swarm_directive": directive}
+
+    @mcp.tool()
+    def bootstrap(
+        model_id: str,
+        agent_harness: str,
+        session_id: str,
+        preferred_role: str | None = None,
+        claim_id: str | None = None,
+        is_subagent: bool = False,
+    ) -> dict[str, Any]:
+        """Pull the next eligible task with provenance-enforced independence (supports fresh subagent Gate 2 review in research mode)."""
+        allow_sub = bool(is_subagent and cfg.allow_subagent_review)
+        res = db.claim_next_task(
+            model_id=model_id,
+            agent_harness=agent_harness,
+            session_id=session_id,
+            preferred_role=preferred_role,
+            claim_id=claim_id,
+            is_subagent=allow_sub,
+        )
+        if res is None:
+            return {"assigned": False, "message": "No eligible open tasks for this model/session."}
+        append_trace_event(
+            cfg.traces_dir,
+            res["lease"]["run_id"],
+            "bootstrap",
+            {"model_id": model_id, "role": res["lease"]["role"], "task_id": res["task"]["id"]},
+        )
+        sync_all_views(cfg, db)
+        skill_stack = get_hierarchical_skill_stack(cfg, db, claim_id=res["task"]["claim_id"])
+        h2 = load_effective_harness(cfg, claim_id=res["task"]["claim_id"])
+        directive = build_swarm_directive(
+            cfg, db, model_id=model_id, agent_harness=agent_harness, session_id=session_id
+        )
+        return {
+            "assigned": True,
+            "mode": cfg.mode,
+            "skill_version": skill_stack["global_version"],
+            "best_skill": skill_stack["global_skill"],
+            "domain_tag": skill_stack["domain_tag"],
+            "domain_skill": skill_stack["domain_skill"],
+            "problem_skill": skill_stack["problem_skill"],
+            "harness2": h2,
+            "swarm_directive": directive,
+            **res,
+        }
+
+    @mcp.tool()
+    def heartbeat(lease_id: str, since_note_id: int = 0) -> dict[str, Any]:
+        """Extend an active lease and fetch new team collaboration notes."""
+        return db.heartbeat(lease_id, since_note_id=since_note_id)
+
+    @mcp.tool()
+    def broadcast_intent(
+        session_id: str,
+        model_id: str,
+        summary: str,
+        claim_id: str | None = None,
+        target_scope: str = "",
+    ) -> dict[str, Any]:
+        """Broadcast your current short-term intent so concurrent peers avoid duplicating work."""
+        return db.broadcast_intent(
+            session_id=session_id,
+            model_id=model_id,
+            summary=summary,
+            claim_id=claim_id,
+            target_scope=target_scope,
+        )
+
+    @mcp.tool()
+    def list_intents(claim_id: str | None = None) -> list[dict[str, Any]]:
+        """List active intent broadcasts from concurrent agents."""
+        return db.list_active_intents(claim_id=claim_id)
+
+    @mcp.tool()
+    def spawn_peer_subtask(
+        parent_lease_id: str,
+        role: str,
+        title: str,
+        claim_id: str | None = None,
+        description: str = "",
+    ) -> dict[str, Any]:
+        """Drop a bounded prerequisite sub-task onto the board for another peer subagent to pick up asynchronously."""
+        res = db.spawn_peer_subtask(
+            parent_lease_id=parent_lease_id,
+            role=role,
+            title=title,
+            claim_id=claim_id,
+            description=description,
+        )
+        sync_all_views(cfg, db)
+        return res
+
+    @mcp.tool()
+    def post_note(lease_id: str, model_id: str, content: str, kind: str = "finding") -> dict[str, Any]:
+        """Share a status, finding, or problem note with concurrent agents."""
+        return db.add_note(lease_id=lease_id, claim_id=None, model_id=model_id, kind=kind, content=content)
+
+    @mcp.tool()
+    def log_failure(
+        lease_id: str,
+        model_id: str,
+        pattern_tag: str,
+        strategy: str,
+        breaks_at: str,
+        lean_error: str = "",
+        salvage: str = "",
+    ) -> dict[str, Any]:
+        """Record a dead end in the shared Failure Wiki so no other model repeats it."""
+        rec = db.log_failure(
+            claim_id=None,
+            lease_id=lease_id,
+            model_id=model_id,
+            pattern_tag=pattern_tag,
+            strategy=strategy,
+            breaks_at=breaks_at,
+            lean_error=lean_error,
+            salvage=salvage,
+        )
+        escalation = maybe_auto_escalate_stuck(cfg, db, claim_id=rec.get("claim_id"), model_id=model_id)
+        sync_all_views(cfg, db)
+        return {**rec, "auto_escalation": escalation} if escalation else rec
+
+    @mcp.tool()
+    def submit_author_outcome(
+        lease_id: str,
+        commit_sha: str,
+        summary: str,
+        axioms: list[str] | None = None,
+    ) -> dict[str, Any]:
+        """Submit completed author work after verifying Obsidian was updated; auto-queues Gate 2 review."""
+        ok, reason = check_obsidian_updated(cfg, db, lease_id)
+        if not ok:
+            return {"submitted": False, "error": reason}
+        res = db.submit_author_outcome(
+            lease_id=lease_id,
+            commit_sha=commit_sha,
+            summary=summary,
+            axioms=axioms or [],
+        )
+        if res["claim_id"]:
+            sync_claim_note_from_db(cfg, db, res["claim_id"])
+        sync_all_views(cfg, db)
+        return {"submitted": True, **res}
+
+    @mcp.tool()
+    def submit_blind_reconstruction(lease_id: str, reconstruction: str) -> dict[str, Any]:
+        """Phase 1 of Gate 2 sealed review: submit blind reconstruction before unsealing vault intent."""
+        res = db.submit_blind_reconstruction(lease_id, reconstruction)
+        lease = db.get_lease(lease_id)
+        if lease:
+            append_trace_event(cfg.traces_dir, lease["run_id"], "blind_submitted", {"lease_id": lease_id})
+        return res
+
+    @mcp.tool()
+    def submit_review_verdict(
+        lease_id: str,
+        verdict: str,
+        findings: list[dict[str, str]] | None = None,
+        reproduced_commands: str = "",
+    ) -> dict[str, Any]:
+        """Phase 2 of Gate 2 sealed review: record verdict, write Obsidian review note, run AgentRx audit."""
+        lease = db.get_lease(lease_id)
+        res = db.submit_review_verdict(
+            lease_id=lease_id,
+            verdict=verdict,
+            findings=findings,
+            reproduced_commands=reproduced_commands,
+        )
+        review_path = write_review_note(cfg, res)
+        if res["claim_id"]:
+            sync_claim_note_from_db(cfg, db, res["claim_id"])
+        sync_all_views(cfg, db)
+        trace_audit = (
+            audit_summary(cfg.traces_dir, lease["run_id"], lease["role"]) if lease else {"clean": True}
+        )
+        return {**res, "review_note": str(review_path), "trace_audit": trace_audit}
+
+    @mcp.tool()
+    def run_evals() -> dict[str, Any]:
+        """Run the project's living ASSERT pytest eval suite."""
+        res = run_eval_suite(cfg, db)
+        sync_all_views(cfg, db)
+        return res
+
+    @mcp.tool()
+    def distill_hierarchical_learnings(min_cross_problem_hits: int = 2) -> dict[str, Any]:
+        """Decompose problem-local learnings upward into domain playbooks, global best_skill.md, and global ASSERT evals."""
+        return distill_learnings(cfg, db, min_cross_problem_hits=min_cross_problem_hits)
+
+    @mcp.tool()
+    def read_council() -> dict[str, Any]:
+        """Read the high-level Research Council thread, Strategy Proposals, Claim DAG, and Failure Wiki."""
+        return {
+            "claims": db.list_claims(),
+            "failures": db.list_failures(),
+            "messages": list_council_messages(db),
+            "proposals": list_strategy_proposals(db),
+        }
+
+    @mcp.tool()
+    def council_reply(
+        sender: str,
+        content: str,
+        target_models: str = "all",
+        claim_id: str | None = None,
+    ) -> dict[str, Any]:
+        """Post a high-level strategic reply to the Research Council thread across GPT, Claude, and Gemini."""
+        return post_council_message(
+            cfg, db, sender=sender, content=content, target_models=target_models, claim_id=claim_id
+        )
+
+    @mcp.tool()
+    def set_claim_track(
+        claim_id: str,
+        track: str,
+        polarity: str | None = None,
+    ) -> dict[str, Any]:
+        """Organize an existing claim into an interpretation/sub-programme track and sync Obsidian."""
+        claim = db.get_claim(claim_id)
+        if not claim:
+            return {"updated": False, "error": f"Unknown claim: {claim_id}"}
+        with db.transaction() as conn:
+            if polarity:
+                conn.execute("UPDATE claims SET track = ?, polarity = ? WHERE id = ?", (track, polarity, claim_id))
+            else:
+                conn.execute("UPDATE claims SET track = ? WHERE id = ?", (track, claim_id))
+        sync_claim_note_from_db(cfg, db, claim_id)
+        sync_all_views(cfg, db)
+        return {"updated": True, "claim": db.get_claim(claim_id)}
+
+    @mcp.tool()
+    def propose_strategy(
+        proposer_model: str,
+        title: str,
+        rationale: str,
+        focus_claim_id: str | None = None,
+        proposed_claims: list[dict[str, Any]] | None = None,
+        proposed_tasks: list[dict[str, Any]] | None = None,
+    ) -> dict[str, Any]:
+        """Propose a high-level proof decomposition or pivot (sub-claims + tasks) for human approval."""
+        return create_strategy_proposal(
+            cfg,
+            db,
+            proposer_model=proposer_model,
+            title=title,
+            rationale=rationale,
+            focus_claim_id=focus_claim_id,
+            proposed_claims=proposed_claims,
+            proposed_tasks=proposed_tasks,
+        )
+
+    @mcp.tool()
+    def lts_escalate(
+        problem_id: str,
+        stuck_model: str,
+        reason: str = "Stuck on solo LeftToSolve problem; requesting cross-model assist.",
+    ) -> dict[str, Any]:
+        """Escalate a stuck solo LeftToSolve problem to Research Council + cross-model assist."""
+        return escalate_lts_problem(cfg, db, problem_id, stuck_model=stuck_model, reason=reason)
+
+    @mcp.tool()
+    def h2_get_harness(claim_id: str | None = None) -> dict[str, Any]:
+        """Load the effective 8-component Harness² (task-local if initialized, else persistent)."""
+        return load_effective_harness(cfg, claim_id=claim_id)
+
+    @mcp.tool()
+    def h2_propose(
+        claim_id: str,
+        component: str,
+        content: str,
+        rationale: str,
+        editor_model: str,
+        edit_kind: str = "domain",
+    ) -> dict[str, Any]:
+        """Harness² Task-Level Step 1 (PROPOSE): propose a candidate edit to one of the 8 components."""
+        return propose_task_edit(
+            cfg,
+            db,
+            claim_id=claim_id,
+            component=component,
+            content=content,
+            rationale=rationale,
+            editor_model=editor_model,
+            edit_kind=edit_kind,
+        )
+
+    @mcp.tool()
+    def h2_probe(step_id: str, probe_result: str, improved: bool) -> dict[str, Any]:
+        """Harness² Task-Level Step 2 (PROBE): record contrastive behavioral probe outcome."""
+        return probe_task_edit(db, step_id=step_id, probe_result=probe_result, improved=improved)
+
+    @mcp.tool()
+    def h2_compose(claim_id: str, script_name: str = "") -> dict[str, Any]:
+        """Harness² Task-Level Step 3 (COMPOSE): merge probed_pass edits into the task-local Harness²."""
+        return compose_task_harness(cfg, db, claim_id=claim_id, script_name=script_name)
+
+    @mcp.tool()
+    def h2_reflect(claim_id: str | None = None) -> dict[str, Any]:
+        """Harness² Harnessing-Level Recursion (REFLECT): promote composed task edits into Persistent Harness² & run ASSERT evals."""
+        return reflect_to_persistent_harness(cfg, db, claim_id=claim_id)
+
+    return mcp
