@@ -90,10 +90,11 @@ def test_author_then_blind_review_over_stdio(tmp_path: Path):
         blocked = await _call(s, "submit_author_outcome", **submit)
         assert blocked["submitted"] is False and "Human-Readable Proof" in blocked["error"]
         note.write_text(note.read_text().replace("_Pending proof._", "By `demo_sat`."), encoding="utf-8")
-        assert (await _call(s, "submit_author_outcome", **submit))["submitted"] is True
+        submitted = await _call(s, "submit_author_outcome", **submit)
+        assert submitted["submitted"] is True
 
         await _call(s, "register_agent", **reviewer, pinned_role="reviewer")
-        rboot = await _call(s, "bootstrap", **reviewer, preferred_role="reviewer")
+        rboot = await _call(s, "bootstrap", **reviewer, task_id=submitted["review_task_id"])
         rlease = rboot["lease"]["id"]
         early = await _call_error(s, "submit_review_verdict", lease_id=rlease, verdict="pass")
         assert "submit blind reconstruction first" in early

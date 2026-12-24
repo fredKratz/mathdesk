@@ -226,7 +226,8 @@ def sync_claim_note_from_db(config: ProjectConfig, db: DeskDB, claim_id: str) ->
     formal_block = _render_formal_block(config, claim["lean_file"], snippet, claim["commit_sha"])
 
     if FORMAL_BLOCK_RE.search(body):
-        body = FORMAL_BLOCK_RE.sub(formal_block, body)
+        # A function, not a string: Lean source contains backslashes that re.sub would treat as escapes.
+        body = FORMAL_BLOCK_RE.sub(lambda _: formal_block, body)
     else:
         body += f"\n\n## Formal Proof (Lean)\n\n{formal_block}\n"
 

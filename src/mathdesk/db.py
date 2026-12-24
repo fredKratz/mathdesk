@@ -454,6 +454,8 @@ class DeskDB:
         task_id = f"T-{uuid.uuid4().hex[:8]}"
         now = iso()
         with self.transaction() as conn:
+            if claim_id and not conn.execute("SELECT 1 FROM claims WHERE id = ?", (claim_id,)).fetchone():
+                raise ValueError(f"Unknown claim: {claim_id}. Create it first with `mathdesk claim add`.")
             conn.execute(
                 """
                 INSERT INTO tasks (
