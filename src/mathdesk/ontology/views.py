@@ -56,7 +56,10 @@ def _claim_part(local: dict[str, Any], claim_id: str) -> dict[str, Any]:
             for g in n["gaps"] if g["state"] == "closed"
         ]  # fmt: skip
         out["holds_only_if"] = [_cut(f"{x['theorem']}: {x['statement']}") for x in n["limits"][:8]]
-        if n["lean"] == "changed":
+        if n["not_found"]:
+            names = _cut(", ".join(n["not_found"]))
+            out["lean"] = f"Not found in the compiled file, or the name fits several theorems: {names}. Check what they assume yourself."
+        elif n["lean"] == "changed":
             out["lean"] = "The claim's commit changed since the last scan, so this may be out of date."
     out["helps_close"] = [f"{c['name']} in {c['claim']}{'' if c['fully'] else ' (partly)'}" for c in n["closes"]]
     out["uses"] = [u["claim"] + (" (copied)" if u["copied"] else "") for u in n["uses"]]
@@ -157,6 +160,7 @@ def summary(cfg: ProjectConfig, db: DeskDB) -> dict[str, Any]:
     return {
         "scanned": bool(local["scanned_at"]),
         "open_gaps": sum(g["state"] != "closed" for n in local["claims"].values() for g in n["gaps"]),
+        "not_read": sum(n["reads"] == "unread" for n in local["claims"].values()),
         "lessons_waiting": sum(
             x["status"] == "proposed" and len(x["problems"]) >= PROBLEMS_NEEDED for x in LessonStore().list()
         ),

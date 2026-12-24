@@ -302,6 +302,8 @@ DASHBOARD_HTML = """<!doctype html>
     color: #e2dfd7; overflow: auto; max-height: 360px; white-space: pre-wrap; margin: 0;
   }
 
+  .btn:disabled { opacity: 0.4; cursor: not-allowed; }
+
   /* Ontology */
   .onto { align-items: start; }
   .onto-side { position: sticky; top: 12px; }
@@ -316,8 +318,7 @@ DASHBOARD_HTML = """<!doctype html>
   .onto-label { font-size: 12px; color: var(--ink-muted); margin: 14px 0 4px; }
   .onto-list { margin: 0; padding-left: 18px; font-size: 13px; line-height: 1.55; overflow-wrap: anywhere; }
 
-  /* Eval Scorecard Grid */
-  .eval-grid { display: grid; grid-template-columns: minmax(0, 1.1fr) minmax(0, 1fr) minmax(0, 1fr); gap: 18px; }
+  /* Scorecard */
   table.scorecard { width: 100%; border-collapse: collapse; font-size: 12px; }
   table.scorecard th { font-family: var(--font-mono); font-size: 10px; letter-spacing: 0.08em; text-transform: uppercase; color: var(--ink-muted); text-align: left; padding: 6px 8px; border-bottom: 1px solid var(--hairline); }
   table.scorecard td { padding: 8px; border-bottom: 1px solid var(--hairline); font-family: var(--font-mono); font-size: 11.5px; }
@@ -339,8 +340,6 @@ DASHBOARD_HTML = """<!doctype html>
     background: var(--ink); color: #141413; font-family: var(--font-mono); font-size: 12px;
     padding: 10px 14px; border-radius: 8px; display: none; box-shadow: 0 12px 30px rgba(0,0,0,0.45);
   }
-  .clickable { cursor: pointer; transition: border-color .15s ease, background .15s ease; }
-  .clickable:hover { border-color: var(--hairline-strong); background: var(--surface-3); }
   .modal-backdrop {
     position: fixed; inset: 0; z-index: 60; background: rgba(10, 10, 9, 0.72);
     backdrop-filter: blur(6px); display: none; align-items: center; justify-content: center; padding: 24px;
@@ -355,14 +354,6 @@ DASHBOARD_HTML = """<!doctype html>
   .modal-title { font-family: var(--font-serif); font-size: 24px; margin: 0; font-weight: 400; }
   .modal-body { padding: 18px 20px; display: flex; flex-direction: column; gap: 12px; }
   .explain-box { background: var(--surface-2); border: 1px solid var(--hairline); border-radius: 9px; padding: 12px 14px; font-size: 13px; line-height: 1.55; color: var(--ink-dim); }
-  .h2-grid { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 10px; }
-  .h2-card {
-    background: var(--surface-2); border: 1px solid var(--hairline); border-radius: 10px;
-    padding: 11px 13px; cursor: pointer; transition: border-color .15s, background .15s;
-    display: flex; flex-direction: column; gap: 5px; text-align: left;
-  }
-  .h2-card:hover { border-color: var(--hairline-strong); background: var(--surface-3); }
-  .h2-card.override { border-color: rgba(251, 191, 36, 0.55); }
   .crumb-bar { display: inline-flex; align-items: center; gap: 6px; margin-left: 8px; flex-wrap: wrap; }
   .crumb-btn {
     font-family: var(--font-mono); font-size: 11px; padding: 4px 10px; border-radius: 999px;
@@ -371,8 +362,6 @@ DASHBOARD_HTML = """<!doctype html>
   .crumb-btn:hover { color: var(--ink); border-color: var(--hairline-strong); }
   .crumb-btn.active { background: var(--surface-2); border-color: var(--hairline-strong); color: var(--ink); font-weight: 600; }
   .crumb-sep { color: var(--ink-muted); font-family: var(--font-mono); font-size: 11px; }
-  .layer-box { background: var(--surface-2); border: 1px solid var(--hairline); border-radius: 10px; overflow: hidden; }
-  .layer-head { padding: 9px 13px; border-bottom: 1px solid var(--hairline); display: flex; justify-content: space-between; align-items: center; gap: 8px; flex-wrap: wrap; }
   [data-tip] { position: relative; }
   [data-tip]:hover::after {
     content: attr(data-tip);
@@ -386,9 +375,7 @@ DASHBOARD_HTML = """<!doctype html>
 
   @media (max-width: 1120px) {
     .workbench, .two-col, .agent-cards { grid-template-columns: 1fr; }
-    .h2-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
     .council-grid { grid-template-columns: 1fr; }
-    .eval-grid { grid-template-columns: 1fr; }
     .deck { grid-template-columns: 1fr; }
     .kpi-strip { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   }
@@ -933,14 +920,17 @@ function switchView(v) {
 let onto = null, ontoLessons = [], ontoSel = null, ontoRaw = '', ontoClosed = new Set();
 const READS = {
   conditional: ['still assumes', 'gate1_pass'], 'gaps closed': ['gaps closed', 'signed_off'],
-  'no gaps': ['no gaps', 'signed_off'], unread: ['Lean not read', 'open']
+  'no gaps': ['no gaps', 'signed_off']
 };
 const PASSED = ['gate1_pass', 'gate2_pass', 'signed_off'];
 
 function claimTag(n) {
   // A claim that has not passed a gate is never shown as finished, whatever its Lean says.
-  if (n.lean === 'unread' || !PASSED.includes(n.status)) return [n.status.replace(/_/g, ' '), n.status];
-  if (n.reads !== 'conditional') return READS[n.reads];
+  if (n.reads === 'unread' || !PASSED.includes(n.status)) return [n.status.replace(/_/g, ' '), n.status];
+  if (n.reads !== 'conditional') {
+    const [tag, style] = READS[n.reads];
+    return [n.limits.length ? tag + ' · limits' : tag, style];
+  }
   const open = n.gaps.filter(g => g.state !== 'closed');
   return open.every(g => g.state === 'partial') ? ['partly proved', 'in_progress'] : READS.conditional;
 }
@@ -1002,11 +992,12 @@ function renderOntology() {
     || '<div class="muted">No lessons yet. Agents propose them from recorded dead ends, and you approve them here.</div>';
 
   document.getElementById('onto-goal').textContent = `Local · ${L.goal}`;
+  const lost = Object.values(L.claims).filter(n => n.not_found.length);
   document.getElementById('onto-scan').innerHTML = (L.scanned_at
     ? `Lean read ${esc(L.scanned_at.slice(0, 16).replace('T', ' '))}Z.`
     : 'Lean has not been read, so unproved assumptions are not shown. Run <code>mathdesk ontology scan</code>.')
     + (L.scanned_at && L.skipped.length ? ` Not read: ${esc(L.skipped.map(x => x.claim).join(', '))}.` : '')
-    + (L.missing.length ? ` Theorems not found: ${esc(L.missing.map(x => typeof x === 'string' ? x : Object.values(x).join(' ')).join(', '))}.` : '');
+    + (lost.length ? ` Some theorems not found: ${esc(lost.map(x => x.id).join(', '))}.` : '');
   const near = ontoNear();
   document.getElementById('onto-local').innerHTML = L.branches.map(b => {
     const ns = b.claims.map(i => L.claims[i]);
@@ -1047,6 +1038,7 @@ function claimDetail(n) {
     <h3 class="inspector-title" style="margin:8px 0 4px">${esc(n.title)}</h3>
     <div class="muted" style="font-size:12.5px">Desk status: ${esc(n.status.replace(/_/g, ' '))}</div>
     ${n.lean === 'changed' ? '<div class="explain-box" style="margin-top:10px">The commit changed since Lean was last read, so this may be out of date.</div>' : ''}
+    ${n.lean !== 'unread' && n.not_found.length ? `<div class="explain-box" style="margin-top:10px">Not found in the compiled file, or the name fits several theorems, so what they assume is unknown: ${esc(n.not_found.join(', '))}</div>` : ''}
     ${n.lean === 'unread' ? '<div class="explain-box" style="margin-top:10px">Lean not read for this claim, so any unproved assumptions are unknown.</div>' : ''}
     ${ontoSection('Still assumes', open.map(g => `<code>${esc(g.name)}</code>: ${esc(g.statement)}`))}
     ${ontoSection('Partly proved by', open.flatMap(g => g.partly_by.map(prover)))}
@@ -1100,6 +1092,9 @@ document.addEventListener('click', async ev => {
     renderOntology();
     const again = [...document.querySelectorAll('[data-onto]')].find(r => r.dataset.onto === ontoSel.kind && r.dataset.id === ontoSel.id);
     if (again) again.focus({preventScroll: true});
+    // On a narrow screen the details sit below the tree.
+    const box = document.getElementById('onto-detail');
+    if (box.getBoundingClientRect().top > innerHeight) box.scrollIntoView({block: 'center'});
     return;
   }
   const btn = ev.target.closest('[data-decide]');
@@ -1790,14 +1785,14 @@ function renderState(s) {
       <div class="kpi"><div><div class="kpi-label">Submitted / PRs</div><div class="kpi-val" style="color:var(--emerald)">${nSub}</div></div><div class="kpi-sub">of ${lts.length} attempted</div></div>
       <div class="kpi"><div><div class="kpi-label">In Flight (Solo)</div><div class="kpi-val" style="color:var(--cobalt)">${nSolo}</div></div><div class="kpi-sub">${nEsc} escalated</div></div>
       <div class="kpi"><div><div class="kpi-label">Released / Upstream</div><div class="kpi-val">${nRel}</div></div><div class="kpi-sub">${m.total_failures} dead ends</div></div>
-      <div class="kpi"><div><div class="kpi-label">Open Gaps</div><div class="kpi-val" style="color:${ont.open_gaps ? 'var(--amber)' : 'var(--ink)'}">${ont.scanned ? ont.open_gaps : '—'}</div></div><div class="kpi-sub">${ont.scanned ? 'still assumed' : 'Lean not read yet'}</div></div>
+      <div class="kpi"><div><div class="kpi-label">Open Gaps</div><div class="kpi-val" style="color:${ont.open_gaps ? 'var(--amber)' : 'var(--ink)'}">${ont.scanned ? ont.open_gaps : '—'}</div></div><div class="kpi-sub">${ont.scanned ? (ont.not_read ? ont.not_read + ' claims not read' : 'still assumed') : 'Lean not read yet'}</div></div>
     `;
   } else {
     document.getElementById('kpis').innerHTML = `
       <div class="kpi"><div><div class="kpi-label">Total Claims</div><div class="kpi-val">${m.total_claims}</div></div><div class="kpi-sub">${m.claims_by_status.in_progress || 0} active</div></div>
       <div class="kpi"><div><div class="kpi-label">Gate 3 Signed Off</div><div class="kpi-val" style="color:var(--emerald)">${m.claims_by_status.signed_off || 0}</div></div><div class="kpi-sub">${m.claims_by_status.gate2_pass || 0} ready</div></div>
-      <div class="kpi"><div><div class="kpi-label">Open Gaps</div><div class="kpi-val" style="color:${ont.open_gaps ? 'var(--amber)' : 'var(--ink)'}">${ont.scanned ? ont.open_gaps : '—'}</div></div><div class="kpi-sub">${ont.scanned ? 'still assumed' : 'Lean not read yet'}</div></div>
-      <div class="kpi"><div><div class="kpi-label">Dead Ends</div><div class="kpi-val">${m.total_failures}</div></div><div class="kpi-sub">${ont.lessons_waiting || 0} lessons to decide</div></div>
+      <div class="kpi"><div><div class="kpi-label">Open Gaps</div><div class="kpi-val" style="color:${ont.open_gaps ? 'var(--amber)' : 'var(--ink)'}">${ont.scanned ? ont.open_gaps : '—'}</div></div><div class="kpi-sub">${ont.scanned ? (ont.not_read ? ont.not_read + ' claims not read' : 'still assumed') : 'Lean not read yet'}</div></div>
+      <div class="kpi"><div><div class="kpi-label">Dead Ends</div><div class="kpi-val">${m.total_failures}</div></div><div class="kpi-sub">${ont.lessons_waiting === 1 ? '1 lesson' : (ont.lessons_waiting || 0) + ' lessons'} to decide</div></div>
     `;
   }
 

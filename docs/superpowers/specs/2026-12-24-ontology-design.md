@@ -23,7 +23,8 @@ exception: when an agent logs a dead end it gets the names of open lessons, so a
 `log_failure` returns the lessons a new dead end might support. Agents propose lessons and add evidence.
 They cannot approve.
 
-**Dashboard**: an Ontology tab replaces "Harness² & Evals".
+**Dashboard**: an Ontology tab replaces "Harness² & Evals" and the per-claim harness page. The hub lists the
+global lessons in place of the global harness.
 
 ## Rules
 
@@ -31,6 +32,7 @@ They cannot approve.
   could be proved once and for all. One that mentions the theorem's own inputs is an *input*. Short
   comparisons are *limits*. A person or agent can correct a wrong label, and the correction is recorded.
 - A gap counts as closed only if the claim that closes it has passed a gate.
+- A claim that was not read, or whose theorems were not found, is shown as unknown, never as free of gaps.
 - A reviewer gets no claim slice until the blind reconstruction is in. Lessons are not sealed.
 - The ontology is advice. It changes no status and no gate.
 

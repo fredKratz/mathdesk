@@ -72,10 +72,10 @@ def _hyp(name, type_, *, claim="C1", gap=True, simple=False, by=()):
     }  # fmt: skip
 
 
-def _saved_scan(cfg, hyps, links=(), undeclared=()):
+def _saved_scan(cfg, hyps, links=(), undeclared=(), missing=()):
     p = cfg.mathdesk_dir / "ontology" / "lean.json"
     p.parent.mkdir(parents=True, exist_ok=True)
-    graph = {"hypotheses": hyps, "links": list(links), "undeclared_uses": list(undeclared), "missing": []}
+    graph = {"hypotheses": hyps, "links": list(links), "undeclared_uses": list(undeclared), "missing": list(missing)}
     p.write_text(json.dumps({"scanned_at": "t", "commits": {"C1": "", "C2": ""}, "skipped": [], "graph": graph}))
 
 
@@ -138,6 +138,19 @@ def test_an_unread_claim_never_looks_free_of_gaps(desk):
     with db.transaction() as conn:
         conn.execute("UPDATE claims SET commit_sha = 'new' WHERE id = 'C1'")
     assert "out of date" in agent_slice(cfg, db, "C1")["claim"]["lean"]
+
+
+def test_a_claim_whose_theorems_were_not_found_never_looks_free_of_gaps(desk):
+    cfg, db = desk
+    _status(db, "C1", "gate2_pass")
+    _saved_scan(cfg, [], missing=[{"claim": "C1", "theorem": "C1.main"}])
+    node = build_local(cfg, db)["claims"]["C1"]
+    assert (node["reads"], node["not_found"]) == ("unread", ["C1.main"])
+    part = agent_slice(cfg, db, "C1")["claim"]
+    assert "C1.main" in part["lean"] and "Check" in part["lean"]
+    _saved_scan(cfg, [_hyp("htj", "Bound c")], missing=[{"claim": "C1", "theorem": "C1.other"}])
+    part = agent_slice(cfg, db, "C1")["claim"]
+    assert part["still_assumes"] and "C1.other" in part["lean"]
 
 
 def test_dead_ends_from_linked_claims_reach_the_agent(desk):
@@ -311,7 +324,9 @@ def test_the_dashboard_shows_both_levels_and_decides_on_lessons(desk, other):
     client = TestClient(create_app(cfg))
     got = client.get("/api/ontology").json()
     assert got["local"]["claims"]["C1"]["reads"] == "conditional" and got["lessons"][0]["id"] == lesson
-    assert client.get("/api/state").json()["ontology"] == {"scanned": True, "open_gaps": 1, "lessons_waiting": 0}
+    assert client.get("/api/state").json()["ontology"] == {
+        "scanned": True, "open_gaps": 1, "not_read": 1, "lessons_waiting": 0,
+    }  # fmt: skip
     assert client.get("/api/hub").json()["lessons"][0]["id"] == lesson
     assert client.get("/api/ontology/slice/C1").json()["claim"]["still_assumes"][0]["name"] == "htj"
     assert client.get("/api/ontology/slice/nope").status_code == 404
@@ -331,4 +346,4 @@ def test_every_element_the_page_writes_to_exists():
     used = set(re.findall(r"getElementById\('([\w-]+)'\)", DASHBOARD_HTML))
     assert used - ids == set()
     called = set(re.findall(r'on(?:click|change)="(?:event\.stopPropagation\(\); )?(\w+)\(', DASHBOARD_HTML))
-    assert called - set(re.findall(r"function (\w+)\(", DASHBOARD_HTML)) == set()
+    assert called - {"if"} - set(re.findall(r"function (\w+)\(", DASHBOARD_HTML)) == set()

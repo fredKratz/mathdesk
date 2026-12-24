@@ -90,6 +90,34 @@ mathdesk fail <lease> --model claude-opus-5-5 --pattern vacuous-statement \
 
 Failures appear in `_Failures.md` in the vault and are given to the next agent that leases a task on the claim.
 
+## Ontology
+
+What is known so far, for agents and for you, at two levels:
+
+- **Local:** this problem as a tree of goal, branches (claim tracks) and claims. For each claim: what its theorems still assume, which claim proves that, when it only holds with limits, what it uses, and its dead ends.
+- **Global:** lessons shared by every problem on this machine, in `~/.mathdesk/ontology.db`. Each is backed by recorded dead ends. An agent proposes one; other problems see it once dead ends from two problems support it and you approve it.
+
+`bootstrap` gives an agent the part for its claim. A reviewer gets it only after submitting the blind reconstruction. It is advice: it changes no status and no gate.
+
+```sh
+mathdesk ontology scan                 # read the compiled Lean; can take minutes
+mathdesk ontology show C1              # what an agent on C1 is given
+mathdesk ontology search "wrong direction"
+mathdesk ontology label Thm.main h input --reason "..." --by you   # correct a wrong gap
+mathdesk ontology lessons
+mathdesk ontology approve G1 --by you  # or use the Ontology tab
+```
+
+`scan` reads `.olean` files, so compile first. Claims it cannot read, and theorems it cannot find, are reported as unknown, never as free of gaps. Settings in `.mathdesk/config.toml`:
+
+| Setting | Meaning |
+| --- | --- |
+| `ontology_lean_path` | Folders with the compiled files and their dependencies. `*` is allowed. |
+| `ontology_build` | Optional command run before each scan, such as a compile. |
+| `ontology_module` | Module name per claim, such as `MyProject.{claim}`. Leave empty to use each claim's Lean file. |
+| `ontology_headlines` | Optional tab-separated file of claim, file and theorem, for claims that list no theorems. |
+| `ontology_settings` | Definitions every theorem takes as given, such as `MyProject.IsMetric`. |
+
 ## Roles
 
 | Role | Does |
@@ -183,13 +211,13 @@ An author cannot submit while the claim note still says `_Pending proof._`. `--s
 
 ## Dashboard
 
-`mathdesk serve --port 8788` shows claims, active agents, the task queue, reviews, failures and the council. You can also approve proposals and sign off claims there. It listens on `127.0.0.1` only and has no login, so anything running on your machine can use it.
+`mathdesk serve --port 8788` shows claims, active agents, the task queue, reviews, failures and the council. The Ontology tab shows both levels and exactly what an agent on each claim receives. You can also approve proposals and lessons, and sign off claims there. It listens on `127.0.0.1` only and has no login, so anything running on your machine can use it.
 
 ## Hooks
 
 `mathdesk init` installs two kinds of hook:
 
-- **Agent hooks** block merging PRs, force-pushing, pushing to `main`, signing off, approving strategy, and editing the generated dashboard, failure and eval notes. They match on the text of a command, so a command that only mentions a blocked one is blocked too. They guard against mistakes and are not a security boundary.
+- **Agent hooks** block merging PRs, force-pushing, pushing to `main`, signing off, approving strategy, deciding on lessons, and editing the generated dashboard, failure and eval notes. They match on the text of a command, so a command that only mentions a blocked one is blocked too. They guard against mistakes and are not a security boundary.
 - **Git hooks** block commits and pushes on `main`, and commits that mix proofs with CI policy.
 
 Set `MATHDESK_LEASE_ID` and `MATHDESK_RUN_ID` in the agent's environment to the IDs from `bootstrap`. Without them, the hooks cannot apply lease rules, such as reviewers not editing the repo, or link tool use to a run. Reviews then report `no_tool_telemetry`.
@@ -214,14 +242,16 @@ Agents can use MCP tools in place of the CLI. `init` writes this to `.mcp.json`:
 | `submit-blind`, `submit-verdict` | `submit_blind_reconstruction`, `submit_review_verdict` |
 | `council read`, `post`, `propose` | `read_council`, `council_reply`, `propose_strategy` |
 | `task spawn` | `spawn_peer_subtask` |
+| `ontology show`, `search`, `propose`, `support` | `ontology_lookup`, `propose_lesson`, `support_lesson` |
 | no equivalent | `post_note` |
 
-There is no MCP tool for sign-off, strategy approval, `release`, `claim add` or `task add`. Restart the MCP server after updating MathDesk.
+There is no MCP tool for sign-off, strategy approval, deciding on lessons, `release`, `claim add` or `task add`. Restart the MCP server after updating MathDesk.
 
 ## Known limitations
 
 - `lease_ttl_minutes` in `config.toml` is not applied yet: leases always last 30 minutes.
 - `enforce_subagent_swarm = false` changes only the advice given to agents. The one-lease-per-session rule stays on.
+- The ontology flags a claim as out of date only when its recorded commit ID changes. A commit recorded as `HEAD`, or compiled files older than their source, are not noticed.
 - The gate and hook caveats described above.
 
 ## Development

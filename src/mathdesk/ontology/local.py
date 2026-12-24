@@ -137,13 +137,16 @@ def build_local(cfg: ProjectConfig, db: DeskDB) -> dict[str, Any]:
     found = load_scan(cfg)
     graph = found["graph"] if found else {"links": [], "hypotheses": [], "undeclared_uses": []}
     labels = _labels(db)
+    not_found: dict[str, list[str]] = defaultdict(list)
+    for m in graph.get("missing", []):
+        not_found[m["claim"]].append(m["theorem"])
     nodes: dict[str, dict[str, Any]] = {}
     for c in rows:
         read = bool(found) and c["id"] in found["commits"]
         nodes[c["id"]] = {
             "id": c["id"], "title": c["title"], "status": c["status"], "branch": c["track"] or "Main",
             "lean": "unread" if not read else "current" if found["commits"][c["id"]] == c["commit_sha"] else "changed",
-            "gaps": [], "limits": [], "closes": [], "uses": [], "used_by": [],
+            "not_found": not_found[c["id"]], "gaps": [], "limits": [], "closes": [], "uses": [], "used_by": [],
             "depends_on": [d for d in c["depends_on"] if d in status], "dead_ends": [], "working": [],
         }  # fmt: skip
 
@@ -199,6 +202,7 @@ def build_local(cfg: ProjectConfig, db: DeskDB) -> dict[str, Any]:
         n["reads"] = (
             "unread" if n["lean"] == "unread"
             else "conditional" if states - {"closed"}
+            else "unread" if n["not_found"]  # what those theorems assume is unknown
             else "gaps closed" if states
             else "no gaps"
         )  # fmt: skip
@@ -208,7 +212,6 @@ def build_local(cfg: ProjectConfig, db: DeskDB) -> dict[str, Any]:
         "project": cfg.project_slug,
         "scanned_at": found["scanned_at"] if found else "",
         "skipped": found["skipped"] if found else [],
-        "missing": graph.get("missing", []),
         "branches": [{"name": b, "claims": ids} for b, ids in branches.items()],
         "claims": nodes,
         "other_dead_ends": loose,
