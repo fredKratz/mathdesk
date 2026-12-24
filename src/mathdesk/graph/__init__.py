@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import subprocess
@@ -22,6 +23,16 @@ class ClaimSource:
     headlines: list[str] = field(default_factory=list)
 
 
+def _modules(claims: Iterable[ClaimSource]) -> tuple[dict[str, list[str]], list[str]]:
+    """The theorems to look at in each module, and the modules that hold several claims."""
+    modules: dict[str, list[str]] = {}
+    count: dict[str, int] = defaultdict(int)
+    for c in claims:
+        count[c.module] += 1
+        modules.setdefault(c.module, []).extend(h for h in c.headlines if h not in modules.get(c.module, []))
+    return modules, [m for m, n in count.items() if n > 1]
+
+
 def read_lean(
     claims: Iterable[ClaimSource],
     *,
@@ -30,16 +41,17 @@ def read_lean(
     settings: Iterable[str] = (),
     timeout: int = 1800,
     cwd: Path | str | None = None,
+    only: Iterable[str] | None = None,
 ) -> dict[str, Any]:
-    """Run the Lean reader over compiled claims. Loads them without running any of their code."""
-    modules: dict[str, list[str]] = {}
-    count: dict[str, int] = defaultdict(int)
-    for c in claims:
-        count[c.module] += 1
-        modules.setdefault(c.module, []).extend(h for h in c.headlines if h not in modules.get(c.module, []))
+    """Run the Lean reader over compiled claims. Loads them without running any of their code.
+
+    With `only`, reads just those modules, and what they change for the others.
+    """
+    modules, shared = _modules(claims)
     args = [
         f"settings={','.join(settings)}",
-        f"shared={','.join(m for m, n in count.items() if n > 1)}",
+        f"shared={','.join(shared)}",
+        *([f"only={','.join(only)}"] if only is not None else []),
         *(f"{m}={','.join(hs)}" for m, hs in modules.items()),
     ]
     env = {**os.environ, "LEAN_PATH": os.pathsep.join(str(p) for p in lean_path)}
@@ -49,6 +61,92 @@ def read_lean(
     if res.returncode != 0:
         raise ValueError(f"the Lean reader failed: {(res.stderr or res.stdout).strip()[-2000:]}")
     return json.loads(res.stdout.strip().splitlines()[-1])
+
+
+def _compiled(module: str, lean_path: list[Path]) -> Path | None:
+    name = module.replace(".", "/") + ".olean"
+    return next((p / name for p in lean_path if (p / name).is_file()), None)
+
+
+def _stamps(modules: Iterable[str], lean_path: list[Path]) -> dict[str, str]:
+    """Size and time of each compiled dependency. Enough to notice a rebuild, and quick for thousands of files."""
+    out = {}
+    for m in modules:
+        f = _compiled(m, lean_path)
+        out[m] = f"{f}:{f.stat().st_size}:{f.stat().st_mtime_ns}" if f else ""
+    return out
+
+
+def _changed(before: dict[str, Any], key: str, now: dict[str, dict[str, Any]], lean_path: list[Path]) -> set[str] | None:
+    """Modules to read again, or None if everything must be."""
+    was = before.get("modules", {})
+    others = before.get("others", {})
+    if before.get("key") != key or set(was) - set(now) or set(now) & set(others) or _stamps(others, lean_path) != others:
+        return None
+    out = {
+        m for m, x in now.items()
+        if m not in was or x["sha256"] != was[m]["sha256"] or set(x["asked"]) - set(was[m]["asked"])
+    }  # fmt: skip
+    # What a theorem depends on is part of its content, so a change also reaches the modules that import it.
+    return out | {m for m, x in was.items() if out & set(x["imports"])}
+
+
+def read_changes(
+    claims: Iterable[ClaimSource],
+    before: dict[str, Any] | None = None,
+    *,
+    lean: str = "lean",
+    lean_path: Iterable[Path | str] = (),
+    settings: Iterable[str] = (),
+    timeout: int = 1800,
+    cwd: Path | str | None = None,
+) -> tuple[dict[str, Any], list[str]]:
+    """Like `read_lean`, but reuses `before`, the record from the last call, for modules that have not changed.
+
+    Returns the new record, whose `data` is what `read_lean` would give, and the modules that were read.
+    """
+    claims, path, settings = list(claims), [Path(p) for p in lean_path], list(settings)
+    modules, shared = _modules(claims)
+    version = subprocess.run([lean, "--version"], cwd=cwd, capture_output=True, text=True, check=False).stdout
+    key = hashlib.sha256(READER.read_bytes() + json.dumps([sorted(settings), sorted(shared), version]).encode()).hexdigest()
+    now: dict[str, dict[str, Any]] = {}
+    for m, asked in modules.items():
+        f = _compiled(m, path)
+        if f is None:
+            raise ValueError(f"{m} is not compiled")
+        with f.open("rb") as fh:
+            now[m] = {"sha256": hashlib.file_digest(fh, "sha256").hexdigest(), "asked": asked}
+    changed = _changed(before or {}, key, now, path)
+    if changed is None:
+        data = read_lean(claims, lean=lean, lean_path=path, settings=settings, timeout=timeout, cwd=cwd)
+        others = _stamps(data["others"], path)
+        changed = set(modules)
+    elif changed:
+        old = before["data"]
+        only = [m for m in modules if m in changed]
+        data = read_lean(claims, lean=lean, lean_path=path, settings=settings, timeout=timeout, cwd=cwd, only=only)
+        for part in ("decls", "conditional_theorems"):
+            rows: dict[str, list] = defaultdict(list)
+            for x in [x for x in old[part] if x["module"] not in changed] + data[part]:
+                rows[x["module"]].append(x)
+            data[part] = [x for m in modules for x in rows[m]]
+        kept: dict[str, list] = defaultdict(list)
+        for h in old["hypotheses"]:
+            kept[h["headline"]].append(h)
+        for h in data["hypotheses"]:
+            if h["module"] not in changed:
+                was = kept[h["headline"]].pop(0)
+                h["by"] = [b for b in was["by"] if b["module"] not in changed] + h["by"]
+        others = _stamps(data["others"], path)
+    else:
+        data, others = dict(before["data"]), before["others"]
+        # A theorem may have been taken off a claim's list since.
+        data["headlines"] = [h for h in data["headlines"] if h["asked"] in modules[h["module"]]]
+        names = {h["name"] for h in data["headlines"]}
+        data["hypotheses"] = [h for h in data["hypotheses"] if h["headline"] in names]
+    for m, x in now.items():
+        x["imports"] = data["imports"][m]
+    return {"key": key, "modules": now, "others": others, "data": data}, [m for m in modules if m in changed]
 
 
 def _reachable(start: Iterable[str], deps: dict[str, list[str]]) -> set[str]:

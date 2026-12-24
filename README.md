@@ -10,7 +10,9 @@ Three places hold the state:
 | Mathematical prose and human sign-off | an Obsidian project folder |
 | Tasks, leases, reviews, failures | `.mathdesk/desk.db` (SQLite) in the repo |
 
-This page covers how to use the desk. [DESIGN.md](DESIGN.md) is the original design blueprint; some of what it describes is not built.
+From these it builds an [ontology](#ontology): what each proof still assumes, which approaches failed, and lessons shared between problems. Agents get the part that matters to them as they work.
+
+This page covers how to use the desk. [DESIGN.md](DESIGN.md) is the design blueprint; some of what it describes is not built.
 
 ## Install
 
@@ -69,7 +71,7 @@ A **task** is a piece of work for one role, usually on a claim. Run `claim add` 
 
 ## Leases
 
-`mathdesk bootstrap` gives an agent one task and a lease on it. The response also includes the claim's logged failures, notes and active intents.
+`mathdesk bootstrap` gives an agent one task and a lease on it. The response also includes the claim's logged failures, notes and active intents, and its part of the [ontology](#ontology).
 
 - **Which task you get:** the highest priority first, then the oldest. `--role` and `--claim` narrow the choice. A claim can have several open tasks, so use `--task <id>` when you want one in particular.
 - **Review backlog:** when three or more reviews are open and you are eligible for one, `bootstrap` offers only reviews unless you pass `--role` or `--task`.
@@ -79,9 +81,9 @@ A **task** is a piece of work for one role, usually on a claim. Run `claim add` 
 
 ## Intents and failures
 
-An **intent** says what you are about to try, so others don't duplicate it. It lasts 30 minutes, and a new one replaces your last. `mathdesk intents` lists the active ones.
+An **intent** says what you are about to try, so others don't duplicate it. It lasts 30 minutes, and a new one replaces your last. `mathdesk intents` lists the active ones. The reply includes dead ends like your plan, what the claim still assumes, and who is working nearby. Dead ends are matched by shared words, so a missing match does not mean the idea is new.
 
-The **Failure Wiki** records dead ends. Log one before you change approach:
+The **Failure Wiki** records dead ends. Log each one when it happens, before you try the next approach:
 
 ```sh
 mathdesk fail <lease> --model claude-opus-5-5 --pattern vacuous-statement \
@@ -97,10 +99,21 @@ What is known so far, for agents and for you, at two levels:
 - **Local:** this problem as a tree of goal, branches (claim tracks) and claims. For each claim: what its theorems still assume, which claim proves that, when it only holds with limits, what it uses, and its dead ends.
 - **Global:** lessons shared by every problem on this machine, in `~/.mathdesk/ontology.db`. Each is backed by recorded dead ends. An agent proposes one; other problems see it once dead ends from two problems support it and you approve it.
 
-`bootstrap` gives an agent the part for its claim. A reviewer gets it only after submitting the blind reconstruction. It is advice: it changes no status and no gate.
+Agents see it as they work:
+
+| When | What they get |
+| --- | --- |
+| `register`, `council read` | open gaps by name, claims not read yet, and lessons |
+| `bootstrap` | the part for the claim |
+| `intent` | dead ends like the plan, and who is working nearby |
+| `heartbeat` | a reminder to log anything that broke |
+| `fail` | open lessons the dead end might support |
+
+It grows as they work: dead ends show up at once, and Lean facts after the next scan. A reviewer gets nothing about the claim until the blind reconstruction is in. It is advice: it changes no status and no gate.
 
 ```sh
-mathdesk ontology scan                 # read the compiled Lean; can take minutes
+mathdesk ontology scan                 # read the compiled Lean that changed since the last scan
+mathdesk ontology scan --full          # read all of it again
 mathdesk ontology show C1              # what an agent on C1 is given
 mathdesk ontology search "wrong direction"
 mathdesk ontology label Thm.main h input --reason "..." --by you   # correct a wrong gap
@@ -108,12 +121,12 @@ mathdesk ontology lessons
 mathdesk ontology approve G1 --by you  # or use the Ontology tab
 ```
 
-`scan` reads `.olean` files, so compile first. Claims it cannot read, and theorems it cannot find, are reported as unknown, never as free of gaps. Settings in `.mathdesk/config.toml`:
+`scan` reads `.olean` files, so compile first. The first scan can take minutes. Later ones read only the changed files and the claims that import them, and give the same result as a full scan. If a setting, the Lean version or an outside dependency changed, everything is read again. Claims it cannot read, and theorems it cannot find, are reported as unknown, never as free of gaps. Settings in `.mathdesk/config.toml`:
 
 | Setting | Meaning |
 | --- | --- |
 | `ontology_lean_path` | Folders with the compiled files and their dependencies. `*` is allowed. |
-| `ontology_build` | Optional command run before each scan, such as a compile. |
+| `ontology_build` | Optional command run before each scan, such as a compile. It runs every time, so make it exit early when its source has not changed. |
 | `ontology_module` | Module name per claim, such as `MyProject.{claim}`. Leave empty to use each claim's Lean file. |
 | `ontology_headlines` | Optional tab-separated file of claim, file and theorem, for claims that list no theorems. |
 | `ontology_settings` | Definitions every theorem takes as given, such as `MyProject.IsMetric`. |
@@ -202,7 +215,7 @@ mathdesk council propose --model claude-opus-5-5 --title "Split C01" --rationale
 
 The desk writes to the vault folder set in `.mathdesk/config.toml`:
 
-- **Generated, do not edit:** `_Dashboard.md`, `_Failures.md`, `_Evals.md`, `_Council.md`.
+- **Generated, do not edit:** `_Dashboard.md`, `_Failures.md`, `_Council.md`, and the older `_Evals.md`.
 - **`claims/`:** you and the agents write the prose. The desk updates only the frontmatter and the marked Lean block.
 - **`reviews/`:** one note per Gate 2 verdict.
 - **`experiments/`, `manuscript/`:** explorer notes and compiled drafts.
@@ -217,7 +230,7 @@ An author cannot submit while the claim note still says `_Pending proof._`. `--s
 
 `mathdesk init` installs two kinds of hook:
 
-- **Agent hooks** block merging PRs, force-pushing, pushing to `main`, signing off, approving strategy, deciding on lessons, and editing the generated dashboard, failure and eval notes. They match on the text of a command, so a command that only mentions a blocked one is blocked too. They guard against mistakes and are not a security boundary.
+- **Agent hooks** block merging PRs, force-pushing, pushing to `main`, signing off, approving strategy, deciding on lessons, and editing the generated notes. They match on the text of a command, so a command that only mentions a blocked one is blocked too. They guard against mistakes and are not a security boundary.
 - **Git hooks** block commits and pushes on `main`, and commits that mix proofs with CI policy.
 
 Set `MATHDESK_LEASE_ID` and `MATHDESK_RUN_ID` in the agent's environment to the IDs from `bootstrap`. Without them, the hooks cannot apply lease rules, such as reviewers not editing the repo, or link tool use to a run. Reviews then report `no_tool_telemetry`.
@@ -252,6 +265,7 @@ There is no MCP tool for sign-off, strategy approval, deciding on lessons, `rele
 - `lease_ttl_minutes` in `config.toml` is not applied yet: leases always last 30 minutes.
 - `enforce_subagent_swarm = false` changes only the advice given to agents. The one-lease-per-session rule stays on.
 - The ontology flags a claim as out of date only when its recorded commit ID changes. A commit recorded as `HEAD`, or compiled files older than their source, are not noticed.
+- The older `h2`, `evolve`, `skill` and `eval` commands are still in the code, and `bootstrap` still sends their rule files. The ontology replaces them; don't build on them.
 - The gate and hook caveats described above.
 
 ## Development

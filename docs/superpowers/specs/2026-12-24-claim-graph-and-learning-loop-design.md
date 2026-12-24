@@ -1,6 +1,6 @@
 # Typed claim graph and one learning loop
 
-Status: draft for approval. Nothing here is built.
+Status: superseded by `2026-12-24-ontology-design.md`. The claim graph was built. The harness learning loop was dropped for shared lessons.
 
 ## Summary
 

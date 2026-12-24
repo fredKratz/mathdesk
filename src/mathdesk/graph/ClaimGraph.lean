@@ -1,7 +1,9 @@
 /-
 Reads compiled claims and prints one JSON object. Run as
-  lean --run ClaimGraph.lean settings=Name,Name shared=Module Module=Headline,Headline ...
+  lean --run ClaimGraph.lean settings=Name,Name shared=Module [only=Module,Module] Module=Headline,Headline ...
 `shared` lists modules that hold several claims. A headline may be a short name if only one theorem ends in it.
+`only` lists the modules that changed since the last read. Constants of other modules are then left out, and a
+headline of another module is only compared with theorems from the changed ones.
 Loads files with `importModules`, which does not run any code from the claims.
 
 For every constant in the listed modules: its dependencies, and a fingerprint of its content that
@@ -168,11 +170,13 @@ unsafe def main (args : List String) : IO UInt32 := do
   initSearchPath (← Lean.getBuildDir)
   let mut settings : NameSet := {}
   let mut shared : NameSet := {}
+  let mut only : Option NameSet := none
   let mut claims : Array (Name × List Name) := #[]
   for a in args do
     match a.splitOn "=" with
     | ["settings", v] => for n in parseList v do settings := settings.insert n
     | ["shared", v] => for n in parseList v do shared := shared.insert n
+    | ["only", v] => only := some ((parseList v).foldl (·.insert ·) {})
     | [m, v] => claims := claims.push (m.toName, parseList v)
     | _ => IO.eprintln s!"bad argument: {a}"; return 2
   let env ← importModules (claims.map fun (m, _) => { module := m }) {} (trustLevel := 0)
@@ -181,6 +185,21 @@ unsafe def main (args : List String) : IO UInt32 := do
     | some i => s.insert i.toNat m
     | none => s
   let c : Ctx := { env, mods }
+  let changed (m : Name) := (only.map (·.contains m)).getD true
+  -- which of the listed modules each one imports, directly or not
+  let mut imports : List (String × Json) := []
+  for (m, _) in claims do
+    let mut seen : Std.HashSet Nat := {}
+    let mut todo : Array Name := #[m]
+    while !todo.isEmpty do
+      let n := todo.back!
+      todo := todo.pop
+      let some i := env.getModuleIdx? n | continue
+      if seen.contains i.toNat then continue
+      seen := seen.insert i.toNat
+      todo := todo ++ env.header.moduleData[i.toNat]!.imports.map (·.module)
+    imports := (toString m, toJson (claims.filterMap fun (k, _) =>
+      if k != m && ((env.getModuleIdx? k).map (seen.contains ·.toNat)).getD false then some (toString k) else none)) :: imports
   -- constants
   let mut mine : Array (Name × Name) := #[]
   for (m, _) in claims do
@@ -191,15 +210,16 @@ unsafe def main (args : List String) : IO UInt32 := do
   let mut thms : Array (ConstantVal × Name) := #[]
   for (n, m) in mine do
     let some info := env.find? n | continue
+    let isThm := info matches .thmInfo _
+    let auto := n.isInternalDetail
+    if isThm && !auto then thms := thms.push (info.toConstantVal, m)
+    unless changed m do continue
     let (fp, st') := (fpConst n |>.run c).run st
     st := st'
     let mut deps : NameSet := info.type.getUsedConstantsAsSet
     if let some v := info.value? (allowOpaque := true) then
       deps := v.getUsedConstantsAsSet.foldl (init := deps) (·.insert ·)
     let used := deps.toList.filter fun d => d != n && (c.modOf d).isSome
-    let isThm := info matches .thmInfo _
-    let auto := n.isInternalDetail
-    if isThm && !auto then thms := thms.push (info.toConstantVal, m)
     decls := decls.push <| Json.mkObj [("name", toJson (toString n)), ("module", toJson (toString m)),
       ("theorem", toJson isThm), ("auto", toJson auto), ("fp", toJson (toString fp)),
       ("deps", toJson (used.map toString))]
@@ -230,6 +250,7 @@ unsafe def main (args : List String) : IO UInt32 := do
           -- Plain conditions are not searched: they limit the scope, and thousands of theorems end in `≤`.
           unless setting || y.bundled || simple || input do
             for (t, tm) in thms do
+              unless changed m || changed tm do continue
               if (tm == m && !shared.contains m) || t.name == h || conclHead t.type != conclHead y.type then continue
               let r ← withCurrHeartbeats <| withTheReader Core.Context ({ · with maxHeartbeats := 20000000 }) <|
                 tryThm t y.type y.var xs
@@ -246,6 +267,7 @@ unsafe def main (args : List String) : IO UInt32 := do
   -- theorems with a non-setting named hypothesis defined in the claims, whether or not they are headlines
   let mut cond : Array Json := #[]
   for (t, m) in thms do
+    unless changed m do continue
     let names ← runMeta env <| forallTelescope t.type fun xs _ => do
       let mut out := #[]
       for y in ← hypsOf c xs do
@@ -256,5 +278,6 @@ unsafe def main (args : List String) : IO UInt32 := do
       return out
     unless names.isEmpty do
       cond := cond.push <| Json.mkObj [("name", toJson (toString t.name)), ("module", toJson (toString m)), ("assumes", toJson names)]
-  IO.println (Json.mkObj [("decls", Json.arr decls), ("hypotheses", Json.arr hyps), ("headlines", Json.arr asks), ("conditional_theorems", Json.arr cond)]).compress
+  IO.println (Json.mkObj [("decls", Json.arr decls), ("hypotheses", Json.arr hyps), ("headlines", Json.arr asks), ("conditional_theorems", Json.arr cond),
+    ("imports", Json.mkObj imports), ("others", toJson (env.header.moduleNames.filter (fun n => !claims.any (·.1 == n)) |>.map toString))]).compress
   return 0

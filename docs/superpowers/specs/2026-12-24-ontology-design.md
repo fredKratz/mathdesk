@@ -19,7 +19,8 @@ dead end. A lesson reaches other problems only when dead ends from two problems 
 approves it. Until then only the problems that supplied evidence see it, marked as not approved. The one
 exception: when an agent logs a dead end it gets the names of open lessons, so a second problem can add evidence.
 
-**For agents**: `bootstrap` returns the slice for the claim, `ontology_lookup` reads any other part, and
+**For agents**: `bootstrap` returns the slice for the claim, `broadcast_intent` returns dead ends like the announced
+plan and who is working nearby, `register_agent` and `read_council` return the open gaps by name, `ontology_lookup` reads any other part, and
 `log_failure` returns the lessons a new dead end might support. Agents propose lessons and add evidence.
 They cannot approve.
 
@@ -35,6 +36,13 @@ global lessons in place of the global harness.
 - A claim that was not read, or whose theorems were not found, is shown as unknown, never as free of gaps.
 - A reviewer gets no claim slice until the blind reconstruction is in. Lessons are not sealed.
 - The ontology is advice. It changes no status and no gate.
+
+## Scanning only what changed
+
+The raw result of the last read is kept with a hash of each compiled file. A scan rereads the changed files and the
+claims that import them, then compares changed theorems with the gaps of unchanged claims, and changed gaps with all
+theorems. The tests check that the result equals a full scan. A change to the settings, the Lean version, the reader or
+an outside dependency, or a claim removed, means a full scan.
 
 ## Measure
 
