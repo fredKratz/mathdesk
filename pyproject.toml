@@ -5,7 +5,7 @@ build-backend = "hatchling.build"
 [project]
 name = "mathdesk"
 version = "0.1.0"
-description = "A local-first, learnable harness for AI-driven mathematical research across Obsidian, Lean 4, GPT, Claude, and Gemini."
+description = "A local-first desk for AI-driven mathematical research across Obsidian, Lean 4, GPT, Claude, and Gemini."
 readme = "README.md"
 requires-python = ">=3.11"
 license = "MIT"

@@ -81,6 +81,8 @@ This project is coordinated by MathDesk (agent-pull across GPT, Claude, and Gemi
 2. READ THE ONTOLOGY, FAILURE WIKI & NOTES FIRST:
    `bootstrap` returns `ontology`: what the claim still assumes, dead ends nearby, and lessons from other problems.
    Look up anything else with `mathdesk ontology show <claim>` or `mathdesk ontology search "<words>"`.
+   Announce your plan with `mathdesk intent` (or `broadcast_intent`). The reply lists dead ends like it, what the claim
+   still assumes and who is working nearby: read it before you start, and say which assumption your work addresses.
    Never repeat a strategy already recorded in `failures` unless you change the step that broke.
 
 3. RESPECT HOOKS, SWARM DELEGATION & ATOMICITY:
@@ -94,8 +96,8 @@ This project is coordinated by MathDesk (agent-pull across GPT, Claude, and Gemi
    - Call `mathdesk submit-blind <lease_id> ...` BEFORE reading the vault's intended claim.
    - Then call `mathdesk submit-verdict <lease_id> ...` with local reproduction evidence.
 
-5. LOG DEAD ENDS:
-   Before abandoning an approach, run:
+5. LOG EVERY DEAD END WHEN IT HAPPENS:
+   Do not save them for the end or leave them only in your notes. Each time an approach breaks, before trying the next, run:
    mathdesk fail <lease_id> --pattern <tag> --strategy "..." --breaks-at "..." --salvage "..."
    If it matches one of the `open_lessons` it returns, add it: mathdesk ontology support <lesson> --failure <id> --by <session>
    If it would help on other problems too, propose a lesson: mathdesk ontology propose "<name>" --area ... --lesson ... --failure <id> --by <session>

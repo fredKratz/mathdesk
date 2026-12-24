@@ -2,12 +2,13 @@
 
 from __future__ import annotations
 
+import os
 import subprocess
 from pathlib import Path
 
 import pytest
 
-from mathdesk.graph import ClaimSource, build_graph, read_lean, render_report
+from mathdesk.graph import ClaimSource, build_graph, read_changes, read_lean, render_report
 
 # A toolchain's own binary: elan's `lean` needs a default toolchain, which may not be set.
 _INSTALLED = sorted((Path.home() / ".elan/toolchains").glob("*v4.33*/bin/lean"))
@@ -244,3 +245,78 @@ def test_a_statement_about_the_theorems_own_inputs_is_not_a_gap(shared):
 def test_a_plain_condition_is_a_limit_not_a_gap(graph):
     small = _hyp(graph, "B", "_small")
     assert small["gap"] is False and small["simple"] is True
+
+
+# --- reading only what changed ---
+
+CLAIMS = [ClaimSource(m, m, [f"{m}.{t}"]) for m, t in (("A", "main"), ("B", "main_of"), ("C", "main"), ("D", "main"), ("E", "bound_of"))]
+
+
+@pytest.fixture
+def project(tmp_path):
+    """Its own copy of the compiled files, and a way to change one."""
+
+    def write(name: str, text: str):
+        (tmp_path / f"{name}.lean").write_text(text)
+        env = {**os.environ, "LEAN_PATH": str(tmp_path)}
+        subprocess.run([LEAN, "-o", f"{name}.olean", f"{name}.lean"], cwd=tmp_path, env=env, check=True, capture_output=True)
+
+    for name in ("Setup", "A", "B", "C", "D", "E"):
+        write(name, FILES[name])
+    return tmp_path, write
+
+
+def _scan(tmp_path, before=None, claims=CLAIMS):
+    """Read what changed, and check that the result is what reading everything gives."""
+    how = {"lean": LEAN, "lean_path": [tmp_path], "settings": ["Good"]}
+    record, read = read_changes(claims, before, **how)
+    assert build_graph(claims, record["data"], declared={}) == build_graph(claims, read_lean(claims, **how), declared={})
+    return record, read
+
+
+def test_an_unchanged_project_is_not_read_again(project):
+    tmp_path, write = project
+    first, read = _scan(tmp_path)
+    assert read == ["A", "B", "C", "D", "E"]
+    write("A", FILES["A"])  # compiled again, with the same content
+    assert _scan(tmp_path, first)[1] == []
+
+
+def test_a_change_is_read_along_with_the_claims_that_import_it(project):
+    tmp_path, write = project
+    first, _ = _scan(tmp_path)
+    write("B", FILES["B"].replace("theorem step", "theorem extra : 1 = 1 := rfl\ntheorem step"))
+    write("C", FILES["C"])
+    assert _scan(tmp_path, first)[1] == ["B", "C"]
+
+
+def test_a_changed_claim_can_open_and_close_gaps_in_claims_that_did_not_change(project):
+    tmp_path, write = project
+    first, _ = _scan(tmp_path)
+    gap = lambda r: next(h for h in build_graph(CLAIMS, r["data"])["hypotheses"] if h["name"] == "bound")  # noqa: E731
+    assert gap(first)["state"] == "partial"
+    write("E", "import Setup\nnamespace E\ntheorem bound_of : 1 = 1 := rfl\nend E\n")
+    second, read = _scan(tmp_path, first)
+    assert (read, gap(second)["state"]) == (["E"], "open")
+    write("E", FILES["E"])
+    assert gap(_scan(tmp_path, second)[0])["state"] == "partial"
+
+
+def test_claims_can_be_added_removed_and_given_other_theorems(project):
+    tmp_path, _ = project
+    first, _ = _scan(tmp_path, claims=CLAIMS[:4])
+    second, read = _scan(tmp_path, first)
+    assert read == ["E"]
+    other = [CLAIMS[0], ClaimSource("B", "B", ["B.step"]), *CLAIMS[2:]]
+    third, read = _scan(tmp_path, second, other)
+    assert read == ["B", "C"]
+    assert _scan(tmp_path, third, CLAIMS[:4])[1] == ["A", "B", "C", "D"]  # fewer claims: read them all
+
+
+def test_a_changed_dependency_outside_the_claims_means_reading_everything(project):
+    tmp_path, write = project
+    first, _ = _scan(tmp_path)
+    write("Setup", FILES["Setup"].replace("0 < n", "1 ≤ n"))
+    for name in ("A", "B", "C", "D", "E"):
+        write(name, FILES[name])
+    assert len(_scan(tmp_path, first)[1]) == 5

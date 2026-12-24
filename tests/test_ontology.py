@@ -180,6 +180,8 @@ def test_scan_reads_compiled_files_and_reports_what_it_skipped(desk, monkeypatch
         scan(cfg, db)
     cfg.ontology_build = "mkdir -p build && lean -o build/All.olean All.lean"
     out = scan(cfg, db)
+    assert out["read"] == ["C1", "C2"]
+    assert scan(cfg, db)["read"] == [] and scan(cfg, db, full=True)["read"] == ["C1", "C2"]
     assert out["skipped"] == [{"claim": "C3", "reason": "names no theorems"}]
     gaps = {g["name"]: g["state"] for g in build_local(cfg, db)["claims"]["C1"]["gaps"]}
     assert gaps["B"] == "closed"
@@ -312,6 +314,48 @@ def test_search_needs_every_word_and_covers_all_three_kinds(desk):
 )
 def test_statements_are_readable(raw, nice):
     assert readable(raw) == nice
+
+
+def _intent(cfg, summary, session="a", claim="C1"):
+    return _cli(cfg, "intent", summary, "--model", "claude-opus-5-6", "--session", session, "--claim", claim)["ontology"]
+
+
+def test_announcing_a_plan_returns_dead_ends_like_it_and_who_is_nearby(desk):
+    cfg, db = desk
+    _saved_scan(cfg, [_hyp("htj", "Bound c", by=[("C2.small", "C2", ["LE.le n 2"])])])
+    _fail(db, "C3", strategy="contract the longest path first")
+    _fail(db, "C3", tag="other", strategy="split into cases")
+    _intent(cfg, "Bound the large case", session="b", claim="C2")
+    got = _intent(cfg, "Try to contract a longest path in the graph")
+    assert [f["tried"] for f in got["similar_dead_ends"]] == ["contract the longest path first"]
+    assert "do differently" in got["advice"]
+    assert got["still_assumes"] == ["htj (partial): Bound c"]
+    assert [w["claim"] for w in got["working_nearby"]] == ["C2"]
+    assert "similar_dead_ends" not in _intent(cfg, "Something unrelated entirely")
+
+
+def test_a_reviewer_announcing_a_plan_learns_nothing_before_the_blind_step(desk):
+    cfg, db = desk
+    _saved_scan(cfg, [_hyp("htj", "SecretStatement c")])
+    db.create_task(role="reviewer", title="Review", claim_id="C1")
+    _cli(cfg, "bootstrap", "--model", "claude-opus-5-6", "--session", "r", "--role", "reviewer")
+    assert list(_intent(cfg, "SecretStatement review plan", session="r")) == ["claim"]
+
+
+def test_planners_see_open_gaps_by_name_and_workers_are_reminded_to_log(desk):
+    cfg, db = desk
+    _saved_scan(cfg, [_hyp("htj", "SecretStatement c")])
+    joined = _cli(cfg, "register", "--model", "claude-opus-5-6", "--session", "s", "--role", "strategist")
+    for note in (joined["ontology"], _cli(cfg, "council", "read")["ontology"]):
+        assert [(g["claim"], g["name"]) for g in note["open_gaps"]] == [("C1", "htj")]
+        assert "SecretStatement" not in json.dumps(note)
+        assert note["not_read"] == []  # C3 was not read, but it has no Lean file
+    with db.transaction() as conn:
+        conn.execute("UPDATE claims SET lean_file = 'All.lean' WHERE id = 'C3'")
+    assert _cli(cfg, "council", "read")["ontology"]["not_read"] == ["C3"]
+    db.create_task(role="author", title="Prove", claim_id="C1")
+    lease = db.claim_next_task(**ME, session_id="a", claim_id="C1")["lease"]["id"]
+    assert "Log it now" in _cli(cfg, "heartbeat", lease)["reminder"]
 
 
 # --- dashboard ---

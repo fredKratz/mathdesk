@@ -80,8 +80,11 @@ from mathdesk.learning.strategist import (
 from mathdesk.models import ClaimStatus, Role, Verdict
 from mathdesk.ontology import (
     LessonStore,
+    LOG_REMINDER,
     agent_slice,
+    board_note,
     build_local,
+    desk_note,
     label_hypothesis,
     open_lessons,
     scan,
@@ -95,16 +98,16 @@ from mathdesk.vault import (
 )
 from mathdesk.writing.compiler import compile_proof_manuscript
 
-app = typer.Typer(help="MathDesk — Local-first, learnable harness for AI-driven math research.")
+app = typer.Typer(help="MathDesk — Local-first desk for AI-driven math research.")
 claim_app = typer.Typer(help="Manage Obsidian-synced mathematical claims.")
 task_app = typer.Typer(help="Manage Desk tasks.")
 hook_app = typer.Typer(help="Deterministic Git & Agent CLI hook entrypoints.")
-eval_app = typer.Typer(help="Living ASSERT eval suite & harness evolution.")
-evolve_app = typer.Typer(help="Self-HPO HarnessOptimizer: scan failures, propose & promote harness patches.")
-skill_app = typer.Typer(help="SkillOpt (Microsoft Research): bounded, validation-gated evolution of best_skill.md.")
+eval_app = typer.Typer(help="Older eval suite. The ontology replaces it.")
+evolve_app = typer.Typer(help="Older harness patches. The ontology replaces them.")
+skill_app = typer.Typer(help="Older best_skill.md editing. The ontology replaces it.")
 council_app = typer.Typer(help="High-level Strategist & multi-agent Research Council across GPT, Claude, and Gemini.")
 lts_app = typer.Typer(help="LeftToSolve Mode: pull open problems, heartbeat leases, and run hierarchical learning distillation.")
-h2_app = typer.Typer(help="Harness² (Google Research): 8-component modular harness + 2-level Propose-Probe-Compose & Reflect.")
+h2_app = typer.Typer(help="Older Harness² editing loop. The ontology replaces it.")
 ontology_app = typer.Typer(help="What is known: this problem's claims and gaps, and lessons shared by every problem.")
 
 app.add_typer(claim_app, name="claim")
@@ -422,10 +425,11 @@ def cmd_intent(
     repo: Optional[Path] = typer.Option(None, "--repo"),
 ) -> None:
     """Agensh 1.5 Intent Broadcast: announce what you are trying so concurrent peers avoid duplicate work."""
-    _, db = _ctx(repo)
+    cfg, db = _ctx(repo)
     rec = db.broadcast_intent(
         session_id=session, model_id=model, summary=summary, claim_id=claim, target_scope=scope
     )
+    rec["ontology"] = board_note(cfg, db, session_id=session, summary=f"{summary} {scope}", claim_id=claim)
     typer.echo(json.dumps(rec, indent=2))
 
 
@@ -453,7 +457,7 @@ def cmd_register(
         session_id=session, model_id=model, agent_harness=harness, pinned_role=role, status="connected"
     )
     directive = build_swarm_directive(cfg, db, model_id=model, agent_harness=harness, session_id=session)
-    typer.echo(json.dumps({**rec, "swarm_directive": directive}, indent=2))
+    typer.echo(json.dumps({**rec, "swarm_directive": directive, "ontology": desk_note(cfg, db)}, indent=2))
 
 
 @app.command("bootstrap")
@@ -528,7 +532,8 @@ def cmd_heartbeat(
 ) -> None:
     """Extend an active lease TTL and check for new team notes or review preemption hints."""
     _, db = _ctx(repo)
-    typer.echo(json.dumps(db.heartbeat(lease_id, since_note_id=since), indent=2))
+    res = db.heartbeat(lease_id, since_note_id=since)
+    typer.echo(json.dumps(res if res["stop"] else {**res, "reminder": LOG_REMINDER}, indent=2))
 
 
 @app.command("release")
@@ -616,18 +621,23 @@ def _ontology_call(action):
 
 
 @ontology_app.command("scan")
-def cmd_ontology_scan(repo: Optional[Path] = typer.Option(None, "--repo")) -> None:
-    """Read the compiled Lean for unproved assumptions and links between claims. Can take minutes."""
+def cmd_ontology_scan(
+    full: bool = typer.Option(False, "--full", help="Read every claim again, not only those that changed."),
+    repo: Optional[Path] = typer.Option(None, "--repo"),
+) -> None:
+    """Read the compiled Lean for unproved assumptions and links between claims. The first scan can take minutes;
+    later ones read only what changed."""
     cfg, db = _ctx(repo)
 
     def run():
-        out = scan(cfg, db)
+        out = scan(cfg, db, full=full)
         gaps = [
             f"{i}: {g['name']} ({g['state']})"
             for i, n in build_local(cfg, db)["claims"].items() for g in n["gaps"] if g["state"] != "closed"
         ]  # fmt: skip
         return {
-            "read": list(out["commits"]), "skipped": out["skipped"], "missing": out["graph"]["missing"], "open_gaps": gaps
+            "read": out["read"], "unchanged": len(out["commits"]) - len(out["read"]),
+            "skipped": out["skipped"], "missing": out["graph"]["missing"], "open_gaps": gaps,
         }  # fmt: skip
 
     _ontology_call(run)
@@ -901,8 +911,8 @@ def cmd_skill_history(repo: Optional[Path] = typer.Option(None, "--repo")) -> No
 
 @council_app.command("read")
 def cmd_council_read(repo: Optional[Path] = typer.Option(None, "--repo")) -> None:
-    """Read the high-level Research Council thread, Strategy Proposals, Claim DAG, and Failure Wiki."""
-    _, db = _ctx(repo)
+    """Read the high-level Research Council thread, Strategy Proposals, Claim DAG, Failure Wiki and open gaps."""
+    cfg, db = _ctx(repo)
     typer.echo(
         json.dumps(
             {
@@ -910,6 +920,7 @@ def cmd_council_read(repo: Optional[Path] = typer.Option(None, "--repo")) -> Non
                 "failures": db.list_failures(),
                 "messages": list_council_messages(db),
                 "proposals": list_strategy_proposals(db),
+                "ontology": desk_note(cfg, db),
             },
             indent=2,
         )

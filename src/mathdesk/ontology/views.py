@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 from typing import Any
 
 from mathdesk.config import ProjectConfig
@@ -165,3 +166,61 @@ def summary(cfg: ProjectConfig, db: DeskDB) -> dict[str, Any]:
             x["status"] == "proposed" and len(x["problems"]) >= PROBLEMS_NEEDED for x in LessonStore().list()
         ),
     }
+
+
+LOG_REMINDER = (
+    "Has an approach broken since your last heartbeat? Log it now with `log_failure` or `mathdesk fail`, "
+    "before you try the next one."
+)
+COMMON = frozenset("with that this from then when into using have which each every will prove proof claim lemma".split())
+
+
+def _words(text: str) -> set[str]:
+    return set(re.findall(r"[a-z0-9]{4,}", text.lower())) - COMMON
+
+
+def board_note(
+    cfg: ProjectConfig, db: DeskDB, *, session_id: str, summary: str, claim_id: str | None = None
+) -> dict[str, Any]:
+    """What an agent should know at the moment it announces a plan: dead ends like it, and what is still open."""
+    lease = next((x for x in db.get_active_leases() if x["session_id"] == session_id), None)
+    if lease and lease["role"] == "reviewer" and not lease["blind_submitted"]:
+        return {"claim": SEALED}
+    local = build_local(cfg, db)
+    plan = _words(summary)
+    scored = []
+    for f in [f for n in local["claims"].values() for f in n["dead_ends"]] + local["other_dead_ends"]:
+        shared = plan & _words(f"{f['pattern_tag']} {f['strategy']} {f['breaks_at']}")
+        if len(shared) >= 2:
+            scored.append((f["claim_id"] == claim_id, len(shared), f))
+    scored.sort(key=lambda x: x[:2], reverse=True)
+    out: dict[str, Any] = {"similar_dead_ends": [_dead_end(f) for *_, f in scored[:3]]}
+    if node := local["claims"].get(claim_id or ""):
+        out["still_assumes"] = [
+            f"{g['name']} ({g['state']}): {_cut(g['statement'])}" for g in node["gaps"] if g["state"] != "closed"
+        ]
+        out["working_nearby"] = [
+            {"claim": i, "session": w["session"], "summary": _cut(w["summary"])}
+            for i in [claim_id, *neighbours(local, claim_id)]
+            for w in local["claims"][i]["working"] if w["session"] != session_id
+        ][:5]  # fmt: skip
+    out["lessons"] = [f"{x['id']}: {x['lesson']}" for x in _pick_lessons(cfg, LessonStore(), local, node and claim_id)[:3]]
+    out = {k: v for k, v in out.items() if v}
+    if "similar_dead_ends" in out:
+        out["advice"] = "Say what you will do differently from these dead ends, or change the plan."
+    return out
+
+
+def desk_note(cfg: ProjectConfig, db: DeskDB) -> dict[str, Any]:
+    """The open gaps and lessons, for planning. Gaps are named without their statements, which would unseal reviews."""
+    claims = build_local(cfg, db)["claims"]
+    in_lean = {c["id"] for c in db.list_claims() if (c["lean_file"] or "").endswith(".lean")}
+    return {
+        "open_gaps": [
+            {"claim": i, "name": g["name"], "state": g["state"], "partly_by": sorted({b["claim"] for b in g["partly_by"]})}
+            for i, n in claims.items() for g in n["gaps"] if g["state"] != "closed"
+        ],
+        "not_read": [i for i, n in claims.items() if n["reads"] == "unread" and i in in_lean],
+        "lessons": open_lessons(cfg),
+        "look_up": "`ontology_lookup` or `mathdesk ontology show <claim>`. Aim new tasks at open gaps, not at dead ends.",
+    }  # fmt: skip

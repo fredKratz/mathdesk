@@ -12,7 +12,7 @@ from typing import Any
 
 from mathdesk.config import ProjectConfig
 from mathdesk.db import DeskDB, iso
-from mathdesk.graph import ClaimSource, build_graph, read_lean
+from mathdesk.graph import ClaimSource, build_graph, read_changes
 from mathdesk.ontology.notation import readable
 from mathdesk.vault import atomic_write
 
@@ -22,6 +22,11 @@ LABELS = ("gap", "input")
 
 def _scan_file(cfg: ProjectConfig) -> Path:
     return cfg.mathdesk_dir / "ontology" / "lean.json"
+
+
+def _read_file(cfg: ProjectConfig) -> Path:
+    """What the reader returned last time, so that the next scan only reads what changed."""
+    return cfg.mathdesk_dir / "ontology" / "read.json"
 
 
 def load_scan(cfg: ProjectConfig) -> dict[str, Any] | None:
@@ -52,8 +57,16 @@ def _headline_table(cfg: ProjectConfig) -> dict[str, list[str]]:
     return out
 
 
-def scan(cfg: ProjectConfig, db: DeskDB, *, timeout: int = 1800) -> dict[str, Any]:
-    """Read every compiled claim and save what the Lean shows. Reading runs none of the claims' code."""
+def _last_read(cfg: ProjectConfig) -> dict[str, Any] | None:
+    try:
+        return json.loads(_read_file(cfg).read_text(encoding="utf-8"))
+    except (FileNotFoundError, json.JSONDecodeError):
+        return None
+
+
+def scan(cfg: ProjectConfig, db: DeskDB, *, full: bool = False, timeout: int = 1800) -> dict[str, Any]:
+    """Read the compiled claims that changed since the last scan, or all of them with `full`, and save what the
+    Lean shows. Reading runs none of the claims' code."""
     if cfg.ontology_build:
         res = subprocess.run(
             cfg.ontology_build, shell=True, cwd=cfg.repo_path, capture_output=True, text=True, timeout=timeout, check=False
@@ -62,8 +75,8 @@ def scan(cfg: ProjectConfig, db: DeskDB, *, timeout: int = 1800) -> dict[str, An
             raise ValueError(f"ontology_build failed: {(res.stderr or res.stdout).strip()[-2000:]}")
     path: list[str] = []
     for p in cfg.ontology_lean_path:
-        full = Path(p).expanduser()
-        path += sorted(glob.glob(str(full if full.is_absolute() else cfg.repo_path / full)))
+        folder = Path(p).expanduser()
+        path += sorted(glob.glob(str(folder if folder.is_absolute() else cfg.repo_path / folder)))
     table = _headline_table(cfg)
     sources, skipped, commits, declared = [], [], {}, {}
     for c in _claims_in_order(db):
@@ -86,14 +99,16 @@ def scan(cfg: ProjectConfig, db: DeskDB, *, timeout: int = 1800) -> dict[str, An
     if not sources:
         why = "; ".join(sorted({s["reason"] for s in skipped})) or "no claim has a Lean file"
         raise ValueError(f"nothing to read ({why}). Check ontology_lean_path and ontology_module in config.toml.")
-    data = read_lean(
-        sources, lean_path=path, settings=cfg.ontology_settings, timeout=timeout, cwd=cfg.repo_path
+    before = None if full else _last_read(cfg)
+    record, read = read_changes(
+        sources, before, lean_path=path, settings=cfg.ontology_settings, timeout=timeout, cwd=cfg.repo_path
     )
-    graph = build_graph(sources, data, declared=declared)
+    graph = build_graph(sources, record["data"], declared=declared)
     out = {"scanned_at": iso(), "commits": commits, "skipped": skipped, "graph": graph}
     _scan_file(cfg).parent.mkdir(parents=True, exist_ok=True)
     atomic_write(_scan_file(cfg), json.dumps(out, ensure_ascii=False) + "\n")
-    return out
+    atomic_write(_read_file(cfg), json.dumps(record, ensure_ascii=False) + "\n")
+    return {**out, "read": [c.claim_id for c in sources if c.module in read]}
 
 
 def label_hypothesis(

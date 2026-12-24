@@ -34,7 +34,7 @@ from mathdesk.learning.strategist import (
     list_strategy_proposals,
     post_council_message,
 )
-from mathdesk.ontology import LessonStore, agent_slice, open_lessons, search
+from mathdesk.ontology import LOG_REMINDER, LessonStore, agent_slice, board_note, desk_note, open_lessons, search
 from mathdesk.vault import sync_all_views, sync_claim_note_from_db, write_review_note
 
 
@@ -69,7 +69,7 @@ def build_mcp_server(repo_root: Path | None = None) -> MCPServer:
         instructions=(
             "MathDesk agent-pull protocol. Call register_agent, then bootstrap to lease a task; "
             "read its `ontology` for unproved assumptions, dead ends and lessons, and ontology_lookup for more; "
-            "broadcast_intent before working, heartbeat to keep the lease, log_failure for dead "
+            "broadcast_intent before working, heartbeat to keep the lease, log_failure for each dead "
             "ends, then submit_author_outcome or (for reviewers) submit_blind_reconstruction "
             "before submit_review_verdict. Strategy goes through read_council, council_reply and "
             "propose_strategy."
@@ -94,7 +94,7 @@ def build_mcp_server(repo_root: Path | None = None) -> MCPServer:
         directive = build_swarm_directive(
             cfg, db, model_id=model_id, agent_harness=agent_harness, session_id=session_id
         )
-        return {**rec, "swarm_directive": directive}
+        return {**rec, "swarm_directive": directive, "ontology": desk_note(cfg, db)}
 
     @mcp.tool()
     @_report_refusals
@@ -150,7 +150,8 @@ def build_mcp_server(repo_root: Path | None = None) -> MCPServer:
     @_report_refusals
     def heartbeat(lease_id: str, since_note_id: int = 0) -> dict[str, Any]:
         """Extend an active lease and fetch new team collaboration notes."""
-        return db.heartbeat(lease_id, since_note_id=since_note_id)
+        res = db.heartbeat(lease_id, since_note_id=since_note_id)
+        return res if res["stop"] else {**res, "reminder": LOG_REMINDER}
 
     @mcp.tool()
     @_report_refusals
@@ -161,14 +162,19 @@ def build_mcp_server(repo_root: Path | None = None) -> MCPServer:
         claim_id: str | None = None,
         target_scope: str = "",
     ) -> dict[str, Any]:
-        """Broadcast your current short-term intent so concurrent peers avoid duplicating work."""
-        return db.broadcast_intent(
+        """Broadcast your current short-term intent so concurrent peers avoid duplicating work.
+
+        Returns `ontology`: dead ends like your plan, what the claim still assumes, and who is working nearby.
+        Read it before you start, and broadcast again if it changes your plan."""
+        rec = db.broadcast_intent(
             session_id=session_id,
             model_id=model_id,
             summary=summary,
             claim_id=claim_id,
             target_scope=target_scope,
         )
+        plan = f"{summary} {target_scope}"
+        return {**rec, "ontology": board_note(cfg, db, session_id=session_id, summary=plan, claim_id=claim_id)}
 
     @mcp.tool()
     @_report_refusals
@@ -348,12 +354,13 @@ def build_mcp_server(repo_root: Path | None = None) -> MCPServer:
     @mcp.tool()
     @_report_refusals
     def read_council() -> dict[str, Any]:
-        """Read the high-level Research Council thread, Strategy Proposals, Claim DAG, and Failure Wiki."""
+        """Read the high-level Research Council thread, Strategy Proposals, Claim DAG, Failure Wiki and open gaps."""
         return {
             "claims": db.list_claims(),
             "failures": db.list_failures(),
             "messages": list_council_messages(db),
             "proposals": list_strategy_proposals(db),
+            "ontology": desk_note(cfg, db),
         }
 
     @mcp.tool()
