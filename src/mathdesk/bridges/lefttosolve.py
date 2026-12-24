@@ -381,7 +381,7 @@ def complete_lts_problem(
         raise KeyError(f"Unknown LeftToSolve problem lease: {problem_id}")
     lease = leases[0]
 
-    # Enforce independent cross-model Gate 2 review before marking a LeftToSolve problem ready to submit
+    # Enforce independent Gate 2 review before marking a LeftToSolve problem ready to submit
     claim = db.get_claim(lease["claim_id"])
     if require_gate2 and (not claim or claim["status"] not in (ClaimStatus.GATE2_PASS.value, ClaimStatus.SIGNED_OFF.value)):
         cur_status = claim["status"] if claim else "missing"
@@ -390,7 +390,7 @@ def complete_lts_problem(
             "problem_id": problem_id,
             "error": (
                 f"Claim {lease['claim_id']} is '{cur_status}', not Gate 2 verified. "
-                "Complete an independent cross-model Gate 2 review before running `lts submit`."
+                "Complete an independent Gate 2 review before running `lts submit`."
             ),
         }
 

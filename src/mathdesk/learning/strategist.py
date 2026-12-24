@@ -83,10 +83,11 @@ def _maybe_queue_organic_synthesis(
 
 
 def list_council_messages(db: DeskDB, limit: int = 50) -> list[dict[str, Any]]:
+    """The newest messages, oldest first."""
     conn = db._connect()
     try:
         rows = conn.execute(
-            "SELECT * FROM council_messages ORDER BY id ASC LIMIT ?", (limit,)
+            "SELECT * FROM (SELECT * FROM council_messages ORDER BY id DESC LIMIT ?) ORDER BY id", (limit,)
         ).fetchall()
         return [dict(r) for r in rows]
     finally:

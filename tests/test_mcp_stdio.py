@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import subprocess
 import sys
 from pathlib import Path
 from typing import Any
@@ -36,6 +37,9 @@ def _desk(tmp_path: Path) -> tuple[ProjectConfig, DeskDB]:
     cfg = load_config(repo)
     cfg.gate_command = f'"{sys.executable}" gate.py'
     cfg.save()
+    git = ["git", "-c", "core.hooksPath=/dev/null", "-c", "user.name=t", "-c", "user.email=t@example.com"]
+    for args in (["init", "-q"], ["add", "Demo.lean", "gate.py"], ["commit", "-q", "-m", "x"]):
+        subprocess.run([*git, *args], cwd=repo, check=True)
     return cfg, DeskDB(cfg.db_path)
 
 
@@ -90,7 +94,7 @@ def test_author_then_blind_review_over_stdio(tmp_path: Path):
             s, "broadcast_intent", session_id="author-1", model_id="claude-opus-5-5", summary="trivial", claim_id="C01"
         )
 
-        submit = {"lease_id": lease, "commit_sha": "abc1234567", "summary": "Proved demo_sat"}
+        submit = {"lease_id": lease, "commit_sha": "HEAD", "summary": "Proved demo_sat"}
         blocked = await _call(s, "submit_author_outcome", **submit)
         assert blocked["submitted"] is False and "Human-Readable Proof" in blocked["error"]
         note.write_text(note.read_text().replace("_Pending proof._", "By `demo_sat`."), encoding="utf-8")

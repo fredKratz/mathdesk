@@ -10,7 +10,7 @@ from typer.testing import CliRunner
 
 from mathdesk.cli import app
 from mathdesk.config import ProjectConfig, load_config
-from mathdesk.db import DeskDB
+from mathdesk.db import DeskDB, IndependenceError
 from mathdesk.hooks.tracer import append_trace_event
 from mathdesk.init_wizard import initialize_project
 from mathdesk.learning.auditor import audit_summary
@@ -150,3 +150,32 @@ def test_cli_json_output_preserves_long_text_and_brackets(desk):
     args = ["intent", summary, "--model", "claude-opus-5-5", "--session", "s1", "--repo", str(desk[0].repo_path)]
     res = CliRunner().invoke(app, args)
     assert json.loads(res.stdout)["summary"] == summary
+
+
+def test_council_shows_the_newest_messages_in_order(tmp_path):
+    from mathdesk.learning.strategist import list_council_messages, post_council_message
+
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    initialize_project(project_name="C", project_slug="c", repo_root=repo, vault_project_dir=tmp_path / "v" / "C")
+    cfg = load_config(repo)
+    db = DeskDB(cfg.db_path)
+    with db.transaction() as conn:
+        conn.execute("DELETE FROM council_messages")
+    for i in range(55):
+        post_council_message(cfg, db, sender="human", content=f"message {i}")
+    assert [m["content"] for m in list_council_messages(db)] == [f"message {i}" for i in range(5, 55)]
+
+
+def test_the_same_model_may_review_from_another_session_but_not_its_own(desk):
+    cfg, db = desk
+    assert cfg.strict_cross_model_review is False
+    db = DeskDB(cfg.db_path, strict_cross_model=cfg.strict_cross_model_review)
+    create_claim_note(cfg, db, claim_id="S1", slug="s", title="S")
+    db.create_task(role="author", title="Prove", claim_id="S1")
+    who = {"model_id": "claude-opus-5-6", "agent_harness": "claude-code"}
+    lease = db.claim_next_task(**who, session_id="author", claim_id="S1")["lease"]["id"]
+    review = db.submit_author_outcome(lease_id=lease, commit_sha="abc", summary="s", gate1_passed=None)["review_task_id"]
+    with pytest.raises(IndependenceError):
+        db.claim_next_task(**who, session_id="author", task_id=review)
+    assert db.claim_next_task(**who, session_id="fresh", task_id=review)["lease"]["role"] == "reviewer"

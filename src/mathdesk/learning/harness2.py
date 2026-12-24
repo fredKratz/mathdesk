@@ -70,7 +70,7 @@ DEFAULT_FILES: dict[str, str] = {
         "- **Spawn Multiple Worker Subagents Across Tasks (Enforced):** Execution roles (`author`, `explorer`, `reviewer`, `policy_author`, `proof_writer`) must be delegated to fresh, isolated worker subagents with unique `--session` IDs (max 1 active execution lease per subagent). Fan out parallel subagents across independent claims and sub-cases.\n"
         "- **Intent Broadcasts (Anti-Duplication):** Before starting a sub-lemma or experiment, broadcast your intent via `mathdesk intent \"...\" --model <m> --session <s> --claim <id>` (or MCP `broadcast_intent`) and inspect `active_intents` returned on `bootstrap`/`heartbeat` so peers never duplicate work.\n"
         "- **Peer Sub-Task Spawning:** Any active worker who discovers a prerequisite lemma or helper task can drop a bounded sub-task onto the board via `mathdesk task spawn <lease_id> <role> \"...\"` (or MCP `spawn_peer_subtask`) for a peer subagent to claim asynchronously.\n"
-        "- **Independent Reviewer & Red-Team Subagents:** Prefer a different model family when online; otherwise spawn a brand-new, isolated subagent with a **distinct `--session` ID** and pass `--subagent` (exact same-session self-review is blocked and Sealed Blind Reconstruction `submit-blind` is still enforced).\n"
+        "- **Independent Reviewer & Red-Team Subagents:** Spawn a brand-new, isolated subagent with a **distinct `--session` ID**; it may be the same model or model family (exact same-session self-review is blocked and Sealed Blind Reconstruction `submit-blind` is still enforced).\n"
     ),
     "plugins.toml": (
         "# Middleware & Hook Policies (Harness²)\n"
