@@ -202,7 +202,10 @@ CREATE TABLE IF NOT EXISTS strategy_proposals (
     proposed_claims_json TEXT NOT NULL DEFAULT '[]',
     proposed_tasks_json TEXT NOT NULL DEFAULT '[]',
     status TEXT NOT NULL DEFAULT 'proposed',
-    created_at TEXT NOT NULL
+    created_at TEXT NOT NULL,
+    proposer_session TEXT NOT NULL DEFAULT '',
+    approved_by TEXT NOT NULL DEFAULT '',
+    approved_at TEXT NOT NULL DEFAULT ''
 );
 
 CREATE TABLE IF NOT EXISTS agent_sessions (
@@ -319,6 +322,10 @@ class DeskDB:
                 conn.execute("ALTER TABLE claims ADD COLUMN track TEXT NOT NULL DEFAULT 'Main'")
             if "polarity" not in cols:
                 conn.execute("ALTER TABLE claims ADD COLUMN polarity TEXT NOT NULL DEFAULT 'proves'")
+            cols = {r["name"] for r in conn.execute("PRAGMA table_info(strategy_proposals)").fetchall()}
+            for col in ("proposer_session", "approved_by", "approved_at"):
+                if col not in cols:
+                    conn.execute(f"ALTER TABLE strategy_proposals ADD COLUMN {col} TEXT NOT NULL DEFAULT ''")
         finally:
             conn.close()
 

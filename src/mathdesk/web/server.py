@@ -1607,7 +1607,7 @@ const ROLE_GUIDE = {
   strategist: {
     summary: 'High-level proof director & Red-Team critic.',
     does: 'Reads the full Claim DAG, Failure Wiki, and Council thread; decomposes stuck claims, spots tangents, or pivots to counterexamples.',
-    guardrails: 'Advisory only — cannot edit Lean files or tick Gate 3 sign-off. Proposals require your approval and cross-model Red-Team review.'
+    guardrails: 'Advisory only — cannot edit Lean files or tick Gate 3 sign-off. Proposals need approval from you or another agent.'
   },
   author: {
     summary: 'Writes formal Lean 4 proofs & human-readable Obsidian prose.',
@@ -1953,7 +1953,7 @@ function renderState(s) {
         <strong style="font-size:13px">${esc(p.title)}</strong>
         <span class="badge st-${p.status === 'approved' ? 'signed_off' : (p.status === 'rejected' ? 'stale' : 'gate1_pass')}">${esc(p.status)}</span>
       </div>
-      <div class="muted mono" style="margin:3px 0;font-size:10.5px">${esc(p.proposer_model)} · focus: ${esc(p.focus_claim_id || 'programme')}</div>
+      <div class="muted mono" style="margin:3px 0;font-size:10.5px">${esc(p.proposer_model)} · focus: ${esc(p.focus_claim_id || 'programme')}${p.approved_by ? ` · approved by ${esc(p.approved_by)}` : ''}</div>
       <div style="font-size:12.5px;margin:6px 0">${esc(p.rationale)}</div>
       <div class="between">
         <span class="muted mono">${(p.proposed_claims||[]).length} sub-claims · ${(p.proposed_tasks||[]).length} tasks</span>
