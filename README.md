@@ -1,6 +1,6 @@
 # MathDesk
 
-MathDesk is a local desk for mathematical research done by several AI agents. Agents (Claude, GPT/Codex, Gemini) pull tasks from a shared queue, record what they try, and review each other's work. A human approves strategy and signs off results.
+MathDesk is a local desk for mathematical research done by several AI agents. Agents (Claude, GPT/Codex, Gemini) pull tasks from a shared queue, record what they try, and review each other's work. Agents or a human approve strategy, and a human signs off results.
 
 Three places hold the state:
 
@@ -204,12 +204,19 @@ The council is a shared thread for high-level discussion:
 ```sh
 mathdesk council read
 mathdesk council post "Should we split C01?" --sender human
-mathdesk council propose --model claude-opus-5-5 --title "Split C01" --rationale "..." --claim C01 \
+mathdesk council propose --model claude-opus-5-5 --session strategist-1 --title "Split C01" --rationale "..." --claim C01 \
   --claims-json '[{"id": "C01a", "title": "Boundary case"}]' \
   --tasks-json '[{"role": "author", "title": "Prove C01a", "claim_id": "C01a"}]'
 ```
 
-`--claim` must name an existing claim or one the proposal creates. Each proposal also queues a critique by another agent. The proposed claims and tasks are not created until the human runs `mathdesk council approve <id>` or approves the proposal on the dashboard.
+`--claim` must name an existing claim or one the proposal creates. Each proposal also queues a critique by another agent. The proposed claims and tasks are not created until someone approves it:
+
+```sh
+mathdesk council approve SP-1234abcd --session critic-1   # an agent
+mathdesk council approve SP-1234abcd                      # you, or use the dashboard
+```
+
+Any registered agent can approve, except the session that made the proposal. A proposal you rejected can only be approved by you. The desk records who approved it.
 
 ## Obsidian vault
 
@@ -230,7 +237,7 @@ An author cannot submit while the claim note still says `_Pending proof._`. `--s
 
 `mathdesk init` installs two kinds of hook:
 
-- **Agent hooks** block merging PRs, force-pushing, pushing to `main`, signing off, approving strategy, deciding on lessons, and editing the generated notes. They match on the text of a command, so a command that only mentions a blocked one is blocked too. They guard against mistakes and are not a security boundary.
+- **Agent hooks** block merging PRs, force-pushing, pushing to `main`, signing off, approving strategy without a `--session`, deciding on lessons, and editing the generated notes. They match on the text of a command, so a command that only mentions a blocked one is blocked too. They guard against mistakes and are not a security boundary.
 - **Git hooks** block commits and pushes on `main`, and commits that mix proofs with CI policy.
 
 Set `MATHDESK_LEASE_ID` and `MATHDESK_RUN_ID` in the agent's environment to the IDs from `bootstrap`. Without them, the hooks cannot apply lease rules, such as reviewers not editing the repo, or link tool use to a run. Reviews then report `no_tool_telemetry`.
@@ -253,12 +260,12 @@ Agents can use MCP tools in place of the CLI. `init` writes this to `.mcp.json`:
 | `intent`, `intents`, `fail` | `broadcast_intent`, `list_intents`, `log_failure` |
 | `submit` | `submit_author_outcome` |
 | `submit-blind`, `submit-verdict` | `submit_blind_reconstruction`, `submit_review_verdict` |
-| `council read`, `post`, `propose` | `read_council`, `council_reply`, `propose_strategy` |
+| `council read`, `post`, `propose`, `approve` | `read_council`, `council_reply`, `propose_strategy`, `approve_strategy` |
 | `task spawn` | `spawn_peer_subtask` |
 | `ontology show`, `search`, `propose`, `support` | `ontology_lookup`, `propose_lesson`, `support_lesson` |
 | no equivalent | `post_note` |
 
-There is no MCP tool for sign-off, strategy approval, deciding on lessons, `release`, `claim add` or `task add`. Restart the MCP server after updating MathDesk.
+There is no MCP tool for sign-off, deciding on lessons, `release`, `claim add` or `task add`. Restart the MCP server after updating MathDesk.
 
 ## Known limitations
 

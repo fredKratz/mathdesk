@@ -70,7 +70,7 @@ def build_mcp_server(repo_root: Path | None = None) -> MCPServer:
             "MathDesk agent-pull protocol. Call register_agent, then bootstrap to lease a task; "
             "read its `ontology` for unproved assumptions, dead ends and lessons, and ontology_lookup for more; "
             "broadcast_intent before working, heartbeat to keep the lease, log_failure for each dead "
-            "ends, then submit_author_outcome or (for reviewers) submit_blind_reconstruction "
+            "end, then submit_author_outcome or (for reviewers) submit_blind_reconstruction "
             "before submit_review_verdict. Strategy goes through read_council, council_reply and "
             "propose_strategy."
         ),
@@ -400,23 +400,34 @@ def build_mcp_server(repo_root: Path | None = None) -> MCPServer:
     @_report_refusals
     def propose_strategy(
         proposer_model: str,
+        session_id: str,
         title: str,
         rationale: str,
         focus_claim_id: str | None = None,
         proposed_claims: list[dict[str, Any]] | None = None,
         proposed_tasks: list[dict[str, Any]] | None = None,
     ) -> dict[str, Any]:
-        """Propose a high-level proof decomposition or pivot (sub-claims + tasks) for human approval."""
+        """Propose a high-level proof decomposition or pivot (sub-claims + tasks) for another agent or the human to approve."""
         return create_strategy_proposal(
             cfg,
             db,
             proposer_model=proposer_model,
+            proposer_session=session_id,
             title=title,
             rationale=rationale,
             focus_claim_id=focus_claim_id,
             proposed_claims=proposed_claims,
             proposed_tasks=proposed_tasks,
         )
+
+    @mcp.tool()
+    @_report_refusals
+    def approve_strategy(proposal_id: str, session_id: str) -> dict[str, Any]:
+        """Approve another agent's strategy proposal: creates its sub-claims and queues its tasks.
+
+        Read the proposal with read_council first, and approve only if it would close what it targets.
+        You cannot approve your own proposal, or one that was rejected."""
+        return approve_strategy_proposal(cfg, db, proposal_id, session_id=session_id)
 
     @mcp.tool()
     @_report_refusals

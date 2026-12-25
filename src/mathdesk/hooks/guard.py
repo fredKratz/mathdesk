@@ -19,7 +19,11 @@ FORBIDDEN_SHELL_PATTERNS = [
     (re.compile(r"\bgit\s+push\s+\S+\s+main\b"), "Direct push to main is prohibited; use a proof/* or policy/* branch."),
     (re.compile(r"\bgit\s+merge\s+main\b"), "Agents may not merge directly into main."),
     (re.compile(r"\bmathdesk\s+signoff\b"), "Gate 3 sign-off is human-only; agents cannot run `mathdesk signoff`."),
-    (re.compile(r"\bmathdesk\s+council\s+approve\b"), "Strategy approval is human-only; agents cannot run `mathdesk council approve`."),
+    (
+        # Without --session, the approval would be recorded as the human's.
+        re.compile(r"\bmathdesk\s+council\s+approve\b(?![^\n;|&]*\s--session[\s=])"),
+        "Agents approving a strategy must give their own session: `mathdesk council approve <id> --session <session>`.",
+    ),
     (
         re.compile(r"\bmathdesk\s+ontology\s+(approve|reject)\b|/api/ontology/lessons/"),
         "Only a person decides on a lesson; agents may propose one or add evidence.",

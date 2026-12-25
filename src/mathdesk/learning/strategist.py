@@ -74,7 +74,7 @@ def _maybe_queue_organic_synthesis(
         description=(
             "Council discussion has progressed beyond the last formal Strategy Proposal. "
             "Read `mathdesk council read`, distill the latest findings/pivots, and submit an updated "
-            "structured plan via `mathdesk council propose` for human approval."
+            "structured plan via `mathdesk council propose`. Another agent or the human then approves it."
         ),
         priority=92,
     )
@@ -99,6 +99,7 @@ def create_strategy_proposal(
     db: DeskDB,
     *,
     proposer_model: str,
+    proposer_session: str = "",
     title: str,
     rationale: str,
     focus_claim_id: str | None = None,
@@ -138,8 +139,8 @@ def create_strategy_proposal(
             """
             INSERT INTO strategy_proposals (
                 id, proposer_model, proposer_family, focus_claim_id, title, rationale,
-                proposed_claims_json, proposed_tasks_json, status, created_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'proposed', ?)
+                proposed_claims_json, proposed_tasks_json, status, created_at, proposer_session
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'proposed', ?, ?)
             """,
             (
                 pid,
@@ -151,12 +152,13 @@ def create_strategy_proposal(
                 json.dumps(proposed_claims),
                 json.dumps(proposed_tasks or []),
                 now,
+                proposer_session.strip(),
             ),
         )
         row = conn.execute("SELECT * FROM strategy_proposals WHERE id = ?", (pid,)).fetchone()
 
     if auto_queue_red_team:
-        # A focus claim that is itself proposed does not exist until the human approves.
+        # A focus claim that is itself proposed does not exist until someone approves.
         queue_red_team_critic(
             config,
             db,
@@ -184,7 +186,9 @@ def queue_red_team_critic(
         f"Red-Team Critique for proposal {proposal_id} ({title}):\n"
         "1. If every proposed sub-claim succeeds, does it actually close the root conjecture?\n"
         "2. Is this a weak side-case or tangent?\n"
-        "3. What is the shortest path back to the main goal (prune, pivot to counterexample, or refine)?"
+        "3. What is the shortest path back to the main goal (prune, pivot to counterexample, or refine)?\n"
+        f"If the plan holds up, approve it: `mathdesk council approve {proposal_id} --session <your session>`. "
+        "If not, post what is wrong to the council."
     )
     task = db.create_task(
         role="strategist",
@@ -241,18 +245,36 @@ def _decode_proposal(row: Any) -> dict[str, Any]:
 
 
 def approve_strategy_proposal(
-    config: ProjectConfig, db: DeskDB, proposal_id: str
+    config: ProjectConfig, db: DeskDB, proposal_id: str, *, session_id: str | None = None
 ) -> dict[str, Any]:
-    """Human-only approval: spawns the proposed sub-claims in Obsidian and queues the tasks."""
+    """Create the proposed claims and queue the tasks.
+
+    `session_id` is the approving agent, and None means the human. An agent must be registered, and cannot approve
+    its own proposal or one that was rejected.
+    """
+    approver = "human"
     with db.transaction() as conn:
+        if session_id is not None:
+            agent = conn.execute(
+                "SELECT model_id FROM agent_sessions WHERE session_id = ?", (session_id.strip(),)
+            ).fetchone()
+            if not agent:
+                raise PermissionError(f"Unknown agent session '{session_id}'. Run `mathdesk register` first.")
+            approver = f"{agent['model_id']} ({session_id.strip()})"
         row = conn.execute("SELECT * FROM strategy_proposals WHERE id = ?", (proposal_id,)).fetchone()
         if not row:
             raise KeyError(f"Unknown strategy proposal: {proposal_id}")
         prop = _decode_proposal(row)
         if prop["status"] == "approved":
             return {"proposal": prop, "spawned_claims": [], "spawned_tasks": []}
+        if session_id is not None:
+            if prop["proposer_session"] == session_id.strip():
+                raise PermissionError(f"{proposal_id} is your own proposal. Another agent or the human must approve it.")
+            if prop["status"] == "rejected":
+                raise PermissionError(f"{proposal_id} was rejected. Only the human can approve it now.")
         conn.execute(
-            "UPDATE strategy_proposals SET status = 'approved' WHERE id = ?", (proposal_id,)
+            "UPDATE strategy_proposals SET status = 'approved', approved_by = ?, approved_at = ? WHERE id = ?",
+            (approver, iso(), proposal_id),
         )
 
     spawned_claims: list[str] = []
@@ -290,6 +312,7 @@ def approve_strategy_proposal(
     return {
         "proposal_id": proposal_id,
         "status": "approved",
+        "approved_by": approver,
         "spawned_claims": spawned_claims,
         "spawned_tasks": spawned_tasks,
     }
@@ -309,7 +332,8 @@ def render_council_note(config: ProjectConfig, db: DeskDB) -> Path:
     prop_md = "\n\n".join(
         f"### `{p['id']}` · **{p['title']}** (`{p['status']}`)\n"
         f"- **Proposer:** `{p['proposer_model']}` · **Focus:** `{p['focus_claim_id'] or 'programme'}`\n"
-        f"- **Rationale:** {p['rationale']}\n"
+        + (f"- **Approved by:** `{p['approved_by']}`\n" if p["approved_by"] else "")
+        + f"- **Rationale:** {p['rationale']}\n"
         f"- **Proposed sub-claims:** {', '.join(c['id'] for c in p['proposed_claims']) or 'none'}\n"
         f"- **Proposed tasks:** {len(p['proposed_tasks'])}\n"
         for p in props
@@ -323,7 +347,7 @@ generated_by: mathdesk
 
 [[_Problem]] · [[_Dashboard]] · [[_Failures]] · [[_Evals]]
 
-## Strategy Proposals (Human-Approved Direction)
+## Strategy Proposals
 
 {prop_md}
 

@@ -944,6 +944,7 @@ def cmd_council_post(
 @council_app.command("propose")
 def cmd_council_propose(
     model: str = typer.Option(..., "--model"),
+    session: str = typer.Option(..., "--session", help="Your session ID. You cannot approve your own proposal."),
     title: str = typer.Option(..., "--title"),
     rationale: str = typer.Option(..., "--rationale"),
     claim: Optional[str] = typer.Option(None, "--claim"),
@@ -951,13 +952,14 @@ def cmd_council_propose(
     tasks_json: str = typer.Option("[]", "--tasks-json"),
     repo: Optional[Path] = typer.Option(None, "--repo"),
 ) -> None:
-    """Submit a structured high-level Strategy Proposal (sub-claims + tasks) for human approval."""
+    """Submit a structured high-level Strategy Proposal (sub-claims + tasks) for another agent or the human to approve."""
     cfg, db = _ctx(repo)
     try:
         prop = create_strategy_proposal(
             cfg,
             db,
             proposer_model=model,
+            proposer_session=session,
             title=title,
             rationale=rationale,
             focus_claim_id=claim,
@@ -973,11 +975,19 @@ def cmd_council_propose(
 @council_app.command("approve")
 def cmd_council_approve(
     proposal_id: str = typer.Argument(...),
+    session: Optional[str] = typer.Option(
+        None, "--session", help="Agents must give their session ID. Leave out if you are the human."
+    ),
     repo: Optional[Path] = typer.Option(None, "--repo"),
 ) -> None:
-    """Human-only approval: spawns the proposed sub-claims in Obsidian and queues tasks."""
+    """Approve a proposal: creates its sub-claims and queues its tasks. Agents cannot approve their own."""
     cfg, db = _ctx(repo)
-    typer.echo(json.dumps(approve_strategy_proposal(cfg, db, proposal_id), indent=2))
+    try:
+        res = approve_strategy_proposal(cfg, db, proposal_id, session_id=session)
+    except (KeyError, PermissionError) as exc:
+        console.print(f"[red]Not approved:[/red] {exc.args[0]}")
+        raise typer.Exit(code=1)
+    typer.echo(json.dumps(res, indent=2))
 
 
 # --- LeftToSolve Mode & Hierarchical Learning CLI ---
