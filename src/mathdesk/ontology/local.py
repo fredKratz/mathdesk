@@ -156,11 +156,14 @@ def build_local(cfg: ProjectConfig, db: DeskDB) -> dict[str, Any]:
     for m in graph.get("missing", []):
         not_found[m["claim"]].append(m["theorem"])
     nodes: dict[str, dict[str, Any]] = {}
+    # A claim may be tied to Lean only through `ontology_headlines`, so until a scan has run, any claim could be.
+    in_lean = {s["claim"] for s in found["skipped"]} if found else set(status)
     for c in rows:
         read = bool(found) and c["id"] in found["commits"]
+        has_lean = read or c["id"] in in_lean or (c["lean_file"] or "").endswith(".lean")
         nodes[c["id"]] = {
             "id": c["id"], "title": c["title"], "status": c["status"], "branch": c["track"] or "Main",
-            "lean": "unread" if not read else "current" if found["commits"][c["id"]] == c["commit_sha"] else "changed",
+            "lean": "none" if not has_lean else "unread" if not read else "current" if found["commits"][c["id"]] == c["commit_sha"] else "changed",
             "not_found": not_found[c["id"]], "gaps": [], "limits": [], "closes": [], "uses": [], "used_by": [],
             "depends_on": [d for d in c["depends_on"] if d in status], "dead_ends": [], "working": [],
         }  # fmt: skip
@@ -215,7 +218,8 @@ def build_local(cfg: ProjectConfig, db: DeskDB) -> dict[str, Any]:
     for n in nodes.values():
         states = {g["state"] for g in n["gaps"]}
         n["reads"] = (
-            "unread" if n["lean"] == "unread"
+            "no lean" if n["lean"] == "none"
+            else "unread" if n["lean"] == "unread"
             else "conditional" if states - {"closed"}
             else "unread" if n["not_found"]  # what those theorems assume is unknown
             else "gaps closed" if states

@@ -926,7 +926,7 @@ const PASSED = ['gate1_pass', 'gate2_pass', 'signed_off'];
 
 function claimTag(n) {
   // A claim that has not passed a gate is never shown as finished, whatever its Lean says.
-  if (n.reads === 'unread' || !PASSED.includes(n.status)) return [n.status.replace(/_/g, ' '), n.status];
+  if (n.reads === 'unread' || n.reads === 'no lean' || !PASSED.includes(n.status)) return [n.status.replace(/_/g, ' '), n.status];
   if (n.reads !== 'conditional') {
     const [tag, style] = READS[n.reads];
     return [n.limits.length ? tag + ' · limits' : tag, style];
@@ -1040,6 +1040,7 @@ function claimDetail(n) {
     ${n.lean === 'changed' ? '<div class="explain-box" style="margin-top:10px">The commit changed since Lean was last read, so this may be out of date.</div>' : ''}
     ${n.lean !== 'unread' && n.not_found.length ? `<div class="explain-box" style="margin-top:10px">Not found in the compiled file, or the name fits several theorems, so what they assume is unknown: ${esc(n.not_found.join(', '))}</div>` : ''}
     ${n.lean === 'unread' ? '<div class="explain-box" style="margin-top:10px">Lean not read for this claim, so any unproved assumptions are unknown.</div>' : ''}
+    ${n.lean === 'none' ? '<div class="explain-box" style="margin-top:10px">This claim has no Lean proof, so assumptions in its written argument are not tracked here.</div>' : ''}
     ${ontoSection('Still assumes', open.map(g => `<code>${esc(g.name)}</code>: ${esc(g.statement)}`))}
     ${ontoSection('Partly proved by', open.flatMap(g => g.partly_by.map(prover)))}
     ${ontoSection('Would close it once it passes a gate', open.flatMap(g => g.closed_by.map(prover)))}
@@ -2457,7 +2458,7 @@ def create_app(config: ProjectConfig | None = None) -> FastAPI:
             failures = [
                 dict(r)
                 for r in conn.execute(
-                    "SELECT id, claim_id, model_family, pattern_tag, created_at FROM failures ORDER BY created_at ASC"
+                    "SELECT id, claim_id, model_family, pattern_tag, created_at FROM failures WHERE withdrawn = 0 ORDER BY created_at ASC"
                 ).fetchall()
             ]
             authors_by_claim = {}

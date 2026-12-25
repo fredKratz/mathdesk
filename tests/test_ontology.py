@@ -59,6 +59,11 @@ def _fail(db, claim, tag="wrong-direction", strategy="reduce it"):
     )["id"]  # fmt: skip
 
 
+def _in_lean(db, claim):
+    with db.transaction() as conn:
+        conn.execute("UPDATE claims SET lean_file = 'All.lean' WHERE id = ?", (claim,))
+
+
 def _status(db, claim, status):
     with db.transaction() as conn:
         conn.execute("UPDATE claims SET status = ? WHERE id = ?", (status, claim))
@@ -134,6 +139,7 @@ def test_an_unread_claim_never_looks_free_of_gaps(desk):
     assert build_local(cfg, db)["claims"]["C1"]["reads"] == "unread"
     assert "Not read" in agent_slice(cfg, db, "C1")["claim"]["lean"]
     _saved_scan(cfg, [])
+    _in_lean(db, "C3")
     assert build_local(cfg, db)["claims"]["C3"]["reads"] == "unread"
     with db.transaction() as conn:
         conn.execute("UPDATE claims SET commit_sha = 'new' WHERE id = 'C1'")
@@ -358,12 +364,99 @@ def test_planners_see_open_gaps_by_name_and_workers_are_reminded_to_log(desk):
     assert "Log it now" in _cli(cfg, "heartbeat", lease)["reminder"]
 
 
+# --- corrections ---
+
+
+def _refused(cfg, *args):
+    res = CliRunner().invoke(app, [*args, "--repo", str(cfg.repo_path)])
+    return res.exit_code == 1
+
+
+def test_a_wrong_dead_end_can_be_corrected_and_the_earlier_text_is_kept(desk):
+    cfg, db = desk
+    n = _fail(db, "C1")
+    lesson = _propose(cfg, db, [n])
+    _cli(cfg, "fail-edit", str(n), "--by", "a", "--reason", "typo in the bound", "--breaks-at", "n = 5")
+    assert db.list_failures()[0]["breaks_at"] == "n = 5" and db.list_failures()[0]["strategy"] == "reduce it"
+    assert json.loads(db.list_failure_edits()[0]["before_json"])["breaks_at"] == "n = 3"
+    assert LessonStore().get(lesson["id"])["evidence"][0]["breaks_at"] == "n = 5"
+    assert "typo in the bound" in (cfg.vault_path / "_Failures.md").read_text()
+
+
+def test_a_withdrawn_dead_end_no_longer_reaches_agents_or_backs_a_lesson(desk):
+    cfg, db = desk
+    n, kept = _fail(db, "C1", strategy="contract a path"), _fail(db, "C1", strategy="split cases")
+    lesson = _propose(cfg, db, [n, kept])
+    _cli(cfg, "fail-edit", str(n), "--by", "a", "--reason", "it works after all", "--withdraw")
+    assert [f["tried"] for f in agent_slice(cfg, db, "C1")["dead_ends_here"]] == ["split cases"]
+    assert db.get_metrics_summary()["total_failures"] == 1
+    assert [e["failure_id"] for e in LessonStore().get(lesson["id"])["evidence"]] == [kept]
+    assert "contract a path" not in (cfg.vault_path / "_Failures.md").read_text()
+
+
+def test_a_correction_needs_a_reason_and_something_to_change(desk):
+    cfg, db = desk
+    n = str(_fail(db, "C1"))
+    assert _refused(cfg, "fail-edit", n, "--by", "a", "--reason", "x")
+    assert _refused(cfg, "fail-edit", n, "--by", "a", "--reason", " ", "--strategy", "y")
+    assert _refused(cfg, "fail-edit", n, "--by", "a", "--reason", "x", "--strategy", " ")
+    assert _refused(cfg, "fail-edit", n, "--by", "a", "--reason", "x", "--strategy", "y", "--withdraw")
+    assert _refused(cfg, "fail-edit", "99", "--by", "a", "--reason", "x", "--withdraw")
+    assert db.list_failure_edits() == []
+
+
+def test_older_desks_keep_their_dead_ends(desk):
+    cfg, db = desk
+    _fail(db, "C1")
+    with db.transaction() as conn:
+        conn.execute("ALTER TABLE failures DROP COLUMN withdrawn")
+    assert len(DeskDB(cfg.db_path).list_failures()) == 1
+
+
+def test_only_the_proposer_can_revise_a_lesson_and_only_until_it_is_decided(desk):
+    cfg, db = desk
+    store = LessonStore()
+    lesson = _propose(cfg, db, [_fail(db, "C1")])
+    n, by = lesson["id"], lesson["proposed_by"]
+    assert store.revise(n, by=by, lesson="Test it first.")["lesson"] == "Test it first."
+    for bad in ({"by": "someone else", "lesson": "y"}, {"by": by, "lesson": " "}, {"by": by}):
+        with pytest.raises(LessonError):
+            store.revise(n, **bad)
+    assert store.revise(n, by=by, withdraw=True)["status"] == "rejected"
+    with pytest.raises(LessonError, match="Only a person"):
+        store.revise(n, by=by, lesson="z")
+
+
+def test_claims_without_lean_are_not_reported_as_unread(desk):
+    cfg, db = desk
+    _saved_scan(cfg, [])
+    assert build_local(cfg, db)["claims"]["C3"]["reads"] == "no lean"
+    assert "no Lean proof" in agent_slice(cfg, db, "C3")["claim"]["lean"]
+    # Tied to Lean only by the headline table, and not compiled: that is unread.
+    path = cfg.mathdesk_dir / "ontology/lean.json"
+    scan_ = json.loads(path.read_text())
+    path.write_text(json.dumps({**scan_, "skipped": [{"claim": "C3", "reason": "C3 is not compiled"}]}))
+    assert build_local(cfg, db)["claims"]["C3"]["reads"] == "unread"
+
+
+def test_submitting_without_dead_ends_gets_a_reminder(desk):
+    cfg, db = desk
+    for session, logs in (("a", False), ("b", True)):
+        db.create_task(role="explorer", title="Look", claim_id="C3")
+        lease = db.claim_next_task(**ME, session_id=session, claim_id="C3")["lease"]["id"]
+        if logs:
+            _cli(cfg, "fail", lease, "--model", "m", "--pattern", "p", "--strategy", "s", "--breaks-at", "b")
+        res = _cli(cfg, "submit", lease, "--summary", "done", "--skip-obsidian-check")
+        assert ("No dead ends were logged" in str(res.get("reminders"))) is not logs
+
+
 # --- dashboard ---
 
 
 def test_the_dashboard_shows_both_levels_and_decides_on_lessons(desk, other):
     cfg, db = desk
     _saved_scan(cfg, [_hyp("htj", "Bound c x")])
+    _in_lean(db, "C3")
     lesson = _propose(cfg, db, [_fail(db, "C1")])["id"]
     client = TestClient(create_app(cfg))
     got = client.get("/api/ontology").json()

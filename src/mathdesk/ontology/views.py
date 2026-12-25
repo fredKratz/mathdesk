@@ -44,7 +44,9 @@ def _claim_part(local: dict[str, Any], claim_id: str) -> dict[str, Any]:
     n = local["claims"][claim_id]
     near = neighbours(local, claim_id)
     out: dict[str, Any] = {"claim": claim_id, "title": n["title"], "status": n["status"], "branch": n["branch"]}
-    if n["lean"] == "unread":
+    if n["lean"] == "none":
+        out["lean"] = "This claim has no Lean proof, so assumptions in its written argument are not tracked here."
+    elif n["lean"] == "unread":
         out["lean"] = "Not read by the last scan. Check for unproved assumptions yourself."
     else:
         out["still_assumes"] = [
@@ -214,13 +216,12 @@ def board_note(
 def desk_note(cfg: ProjectConfig, db: DeskDB) -> dict[str, Any]:
     """The open gaps and lessons, for planning. Gaps are named without their statements, which would unseal reviews."""
     claims = build_local(cfg, db)["claims"]
-    in_lean = {c["id"] for c in db.list_claims() if (c["lean_file"] or "").endswith(".lean")}
     return {
         "open_gaps": [
             {"claim": i, "name": g["name"], "state": g["state"], "partly_by": sorted({b["claim"] for b in g["partly_by"]})}
             for i, n in claims.items() for g in n["gaps"] if g["state"] != "closed"
         ],
-        "not_read": [i for i, n in claims.items() if n["reads"] == "unread" and i in in_lean],
+        "not_read": [i for i, n in claims.items() if n["reads"] == "unread"],
         "lessons": open_lessons(cfg),
         "look_up": "`ontology_lookup` or `mathdesk ontology show <claim>`. Aim new tasks at open gaps, not at dead ends.",
     }  # fmt: skip

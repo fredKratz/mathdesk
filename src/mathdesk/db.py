@@ -126,6 +126,17 @@ CREATE TABLE IF NOT EXISTS failures (
     breaks_at TEXT NOT NULL,
     lean_error TEXT NOT NULL DEFAULT '',
     salvage TEXT NOT NULL DEFAULT '',
+    created_at TEXT NOT NULL,
+    withdrawn INTEGER NOT NULL DEFAULT 0
+);
+
+CREATE TABLE IF NOT EXISTS failure_edits (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    failure_id INTEGER NOT NULL,
+    action TEXT NOT NULL,
+    before_json TEXT NOT NULL,
+    reason TEXT NOT NULL,
+    edited_by TEXT NOT NULL,
     created_at TEXT NOT NULL
 );
 
@@ -322,6 +333,9 @@ class DeskDB:
                 conn.execute("ALTER TABLE claims ADD COLUMN track TEXT NOT NULL DEFAULT 'Main'")
             if "polarity" not in cols:
                 conn.execute("ALTER TABLE claims ADD COLUMN polarity TEXT NOT NULL DEFAULT 'proves'")
+            cols = {r["name"] for r in conn.execute("PRAGMA table_info(failures)").fetchall()}
+            if "withdrawn" not in cols:
+                conn.execute("ALTER TABLE failures ADD COLUMN withdrawn INTEGER NOT NULL DEFAULT 0")
             cols = {r["name"] for r in conn.execute("PRAGMA table_info(strategy_proposals)").fetchall()}
             for col in ("proposer_session", "approved_by", "approved_at"):
                 if col not in cols:
@@ -1155,6 +1169,39 @@ class DeskDB:
             )
             return dict(conn.execute("SELECT * FROM failures WHERE id = ?", (cur.lastrowid,)).fetchone())
 
+    def edit_failure(
+        self, failure_id: int, *, by: str, reason: str, withdraw: bool = False, **changes: str | None
+    ) -> dict[str, Any]:
+        """Correct a dead end, or withdraw one that is wrong. The earlier text is kept in `failure_edits`."""
+        changes = {k: v.strip() for k, v in changes.items() if v is not None}
+        if unknown := set(changes) - {"pattern_tag", "strategy", "breaks_at", "salvage"}:
+            raise ValueError(f"these cannot be edited: {', '.join(sorted(unknown))}")
+        if not (by.strip() and reason.strip()):
+            raise ValueError("say who is making the change, and why")
+        if withdraw == bool(changes):
+            raise ValueError("give the corrected text, or withdraw the entry, but not both")
+        if blank := [k for k, v in changes.items() if not v and k != "salvage"]:
+            raise ValueError(f"cannot be empty: {', '.join(blank)}")
+        with self.transaction() as conn:
+            row = conn.execute("SELECT * FROM failures WHERE id = ? AND withdrawn = 0", (failure_id,)).fetchone()
+            if not row:
+                raise ValueError(f"no such dead end on this desk: {failure_id}")
+            conn.execute(
+                "INSERT INTO failure_edits (failure_id, action, before_json, reason, edited_by, created_at) "
+                "VALUES (?, ?, ?, ?, ?, ?)",
+                (failure_id, "withdrawn" if withdraw else "corrected", json.dumps(dict(row)), reason.strip(), by.strip(), iso()),
+            )
+            for col, value in ({"withdrawn": 1} if withdraw else changes).items():
+                conn.execute(f"UPDATE failures SET {col} = ? WHERE id = ?", (value, failure_id))
+            return dict(conn.execute("SELECT * FROM failures WHERE id = ?", (failure_id,)).fetchone())
+
+    def list_failure_edits(self) -> list[dict[str, Any]]:
+        conn = self._connect()
+        try:
+            return [dict(r) for r in conn.execute("SELECT * FROM failure_edits ORDER BY id DESC").fetchall()]
+        finally:
+            conn.close()
+
     def list_failures(self, claim_id: str | None = None) -> list[dict[str, Any]]:
         conn = self._connect()
         try:
@@ -1166,10 +1213,10 @@ class DeskDB:
     def _get_failures_conn(conn: sqlite3.Connection, claim_id: str | None) -> list[dict[str, Any]]:
         if claim_id:
             rows = conn.execute(
-                "SELECT * FROM failures WHERE claim_id = ? ORDER BY id DESC", (claim_id,)
+                "SELECT * FROM failures WHERE claim_id = ? AND withdrawn = 0 ORDER BY id DESC", (claim_id,)
             ).fetchall()
         else:
-            rows = conn.execute("SELECT * FROM failures ORDER BY id DESC").fetchall()
+            rows = conn.execute("SELECT * FROM failures WHERE withdrawn = 0 ORDER BY id DESC").fetchall()
         return [dict(r) for r in rows]
 
     @staticmethod
@@ -1611,7 +1658,7 @@ class DeskDB:
         try:
             claims = [self._decode_claim(r) for r in conn.execute("SELECT * FROM claims").fetchall()]
             reviews = [dict(r) for r in conn.execute("SELECT * FROM reviews ORDER BY created_at DESC").fetchall()]
-            failures = [dict(r) for r in conn.execute("SELECT * FROM failures ORDER BY id DESC").fetchall()]
+            failures = self._get_failures_conn(conn, None)
             eval_runs = [dict(r) for r in conn.execute("SELECT * FROM eval_runs ORDER BY created_at DESC LIMIT 20").fetchall()]
             pattern_counts: dict[str, int] = {}
             for f in failures:

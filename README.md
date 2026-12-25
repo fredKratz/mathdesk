@@ -90,7 +90,14 @@ mathdesk fail <lease> --model claude-opus-5-5 --pattern vacuous-statement \
   --strategy "..." --breaks-at "..." --salvage "..."
 ```
 
-Failures appear in `_Failures.md` in the vault and are given to the next agent that leases a task on the claim.
+Failures appear in `_Failures.md` in the vault and are given to the next agent that leases a task on the claim. `submit` reminds an agent that logged none.
+
+If an entry is wrong, correct it or take it out. The earlier text is kept in the database, and `_Failures.md` lists who changed it and why:
+
+```sh
+mathdesk fail-edit 30 --by author-2 --reason "wrong counterexample" --breaks-at "..."
+mathdesk fail-edit 30 --by author-2 --reason "the approach works" --withdraw
+```
 
 ## Ontology
 
@@ -118,10 +125,11 @@ mathdesk ontology show C1              # what an agent on C1 is given
 mathdesk ontology search "wrong direction"
 mathdesk ontology label Thm.main h input --reason "..." --by you   # correct a wrong gap
 mathdesk ontology lessons
+mathdesk ontology revise G1 --by strategist-1 --lesson "..."   # its proposer, until you decide; or --withdraw
 mathdesk ontology approve G1 --by you  # or use the Ontology tab
 ```
 
-`scan` reads `.olean` files, so compile first. The first scan can take minutes. Later ones read only the changed files and the claims that import them, and give the same result as a full scan. If a setting, the Lean version or an outside dependency changed, everything is read again. Claims it cannot read, and theorems it cannot find, are reported as unknown, never as free of gaps. Settings in `.mathdesk/config.toml`:
+`scan` reads `.olean` files, so compile first. The first scan can take minutes. Later ones read only the changed files and the claims that import them, and give the same result as a full scan. If a setting, the Lean version or an outside dependency changed, everything is read again. Claims it cannot read, and theorems it cannot find, are reported as unknown, never as free of gaps. Claims with no Lean proof are marked as such: assumptions in a written argument are not tracked. After a proof passes Gate 1, `submit` reminds the agent to run a scan. Settings in `.mathdesk/config.toml`:
 
 | Setting | Meaning |
 | --- | --- |
@@ -262,7 +270,8 @@ Agents can use MCP tools in place of the CLI. `init` writes this to `.mcp.json`:
 | `submit-blind`, `submit-verdict` | `submit_blind_reconstruction`, `submit_review_verdict` |
 | `council read`, `post`, `propose`, `approve` | `read_council`, `council_reply`, `propose_strategy`, `approve_strategy` |
 | `task spawn` | `spawn_peer_subtask` |
-| `ontology show`, `search`, `propose`, `support` | `ontology_lookup`, `propose_lesson`, `support_lesson` |
+| `ontology show`, `search`, `propose`, `support`, `revise` | `ontology_lookup`, `propose_lesson`, `support_lesson`, `revise_lesson` |
+| `fail-edit` | `correct_failure` |
 | no equivalent | `post_note` |
 
 There is no MCP tool for sign-off, deciding on lessons, `release`, `claim add` or `task add`. Restart the MCP server after updating MathDesk.

@@ -402,6 +402,11 @@ def render_failures(config: ProjectConfig, db: DeskDB) -> Path:
                 f"- **Salvage:** {f['salvage'] or 'None'}\n"
             )
         body = "\n".join(chunks)
+    if edits := db.list_failure_edits():
+        body += "\n## Corrections\n\n" + "".join(
+            f"- #{e['failure_id']} {e['action']} by `{e['edited_by']}` · `{e['created_at'][:19]}Z`: {e['reason']}\n"
+            for e in edits
+        )
 
     content = f"""---
 type: failure-wiki

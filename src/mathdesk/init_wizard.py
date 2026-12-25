@@ -101,6 +101,7 @@ This project is coordinated by MathDesk (agent-pull across GPT, Claude, and Gemi
 5. LOG EVERY DEAD END WHEN IT HAPPENS:
    Do not save them for the end or leave them only in your notes. Each time an approach breaks, before trying the next, run:
    mathdesk fail <lease_id> --pattern <tag> --strategy "..." --breaks-at "..." --salvage "..."
+   If an entry turns out to be wrong, correct it instead of adding a second one: mathdesk fail-edit <id> --by <session> --reason "..." (--strategy/--breaks-at/... or --withdraw)
    If it matches one of the `open_lessons` it returns, add it: mathdesk ontology support <lesson> --failure <id> --by <session>
    If it would help on other problems too, propose a lesson: mathdesk ontology propose "<name>" --area ... --lesson ... --failure <id> --by <session>
 """,

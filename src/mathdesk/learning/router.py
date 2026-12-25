@@ -26,7 +26,7 @@ def compute_role_affinity(config: ProjectConfig, db: DeskDB) -> dict[str, Any]:
     try:
         prov = [dict(r) for r in conn.execute("SELECT * FROM provenance").fetchall()]
         reviews = [dict(r) for r in conn.execute("SELECT * FROM reviews").fetchall()]
-        failures = [dict(r) for r in conn.execute("SELECT * FROM failures").fetchall()]
+        failures = [dict(r) for r in conn.execute("SELECT * FROM failures WHERE withdrawn = 0").fetchall()]
         proposals = [dict(r) for r in conn.execute("SELECT * FROM strategy_proposals").fetchall()]
     finally:
         conn.close()
