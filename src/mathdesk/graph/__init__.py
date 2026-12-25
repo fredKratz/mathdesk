@@ -250,7 +250,8 @@ def build_graph(
         if claim is None:
             continue
         by = sorted(
-            (b for b in h["by"] if owner.get(b["theorem"], claim) != claim),
+            # A claim that proves its own assumption elsewhere in the file has closed it.
+            (b for b in h["by"] if b["theorem"] in owner and (owner[b["theorem"]] != claim or not b["remaining"])),
             key=lambda b: (len(b["remaining"]), b["theorem"]),
         )
         state = ""
@@ -266,7 +267,7 @@ def build_graph(
             }
         )  # fmt: skip
         for b in by if state in ("discharged", "partial") else []:
-            if state == "discharged" and b["remaining"]:
+            if owner[b["theorem"]] == claim or (state == "discharged" and b["remaining"]):
                 continue
             links.append(
                 {"kind": "discharges" if state == "discharged" else "partly_discharges",

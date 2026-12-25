@@ -8,7 +8,8 @@ Loads files with `importModules`, which does not run any code from the claims.
 
 For every constant in the listed modules: its dependencies, and a fingerprint of its content that
 ignores names, so a proof copied under another namespace has the same fingerprint.
-For every headline: its hypotheses, and which theorems from other listed modules would prove them.
+For every headline: its hypotheses, and which theorems from the listed modules would prove them. From the
+headline's own module, only complete proofs count.
 -/
 import Lean
 open Lean Meta
@@ -251,10 +252,11 @@ unsafe def main (args : List String) : IO UInt32 := do
           unless setting || y.bundled || simple || input do
             for (t, tm) in thms do
               unless changed m || changed tm do continue
-              if (tm == m && !shared.contains m) || t.name == h || conclHead t.type != conclHead y.type then continue
+              if t.name == h || conclHead t.type != conclHead y.type then continue
               let r ← withCurrHeartbeats <| withTheReader Core.Context ({ · with maxHeartbeats := 20000000 }) <|
                 tryThm t y.type y.var xs
               if let some left := r then
+                if tm == m && !shared.contains m && !left.isEmpty then continue
                 if (← collectAxioms t.name).contains ``sorryAx then continue
                 by_ := by_.push <| Json.mkObj [("theorem", toJson (toString t.name)),
                   ("module", toJson (toString tm)), ("remaining", toJson left)]

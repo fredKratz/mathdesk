@@ -239,6 +239,29 @@ def build_mcp_server(repo_root: Path | None = None) -> MCPServer:
 
     @mcp.tool()
     @_report_refusals
+    def correct_failure(
+        failure_id: int,
+        edited_by: str,
+        reason: str,
+        pattern_tag: str | None = None,
+        strategy: str | None = None,
+        breaks_at: str | None = None,
+        salvage: str | None = None,
+        withdraw: bool = False,
+    ) -> dict[str, Any]:
+        """Correct a dead end that is wrong, or take it out with `withdraw`. Do this rather than logging a second one.
+
+        Give only the fields that change. The earlier text and your reason are kept."""
+        rec = db.edit_failure(
+            failure_id, by=edited_by, reason=reason, withdraw=withdraw,
+            pattern_tag=pattern_tag, strategy=strategy, breaks_at=breaks_at, salvage=salvage,
+        )  # fmt: skip
+        LessonStore().failure_edited(cfg.project_slug, rec)
+        sync_all_views(cfg, db)
+        return rec
+
+    @mcp.tool()
+    @_report_refusals
     def ontology_lookup(claim_id: str | None = None, query: str | None = None) -> dict[str, Any]:
         """Look up what is known: one claim's unproved assumptions, links and dead ends, or a word search over
         claims, dead ends and lessons. With neither, the open gaps and lessons for the whole problem.
@@ -266,6 +289,23 @@ def build_mcp_server(repo_root: Path | None = None) -> MCPServer:
     def support_lesson(lesson_id: str, failure_ids: list[int], added_by: str) -> dict[str, Any]:
         """Add dead ends recorded on this desk as evidence for an existing lesson."""
         return LessonStore().support(db, cfg.project_slug, lesson_id, failure_ids=failure_ids, by=added_by)
+
+    @mcp.tool()
+    @_report_refusals
+    def revise_lesson(
+        lesson_id: str,
+        proposed_by: str,
+        area: str | None = None,
+        name: str | None = None,
+        lesson: str | None = None,
+        withdraw: bool = False,
+    ) -> dict[str, Any]:
+        """Reword a lesson you proposed, or take it back with `withdraw`, until a person has decided on it.
+
+        `proposed_by` must be the name it was proposed under."""
+        return LessonStore().revise(
+            lesson_id, by=proposed_by, withdraw=withdraw, area=area, name=name, lesson=lesson
+        )
 
     @mcp.tool()
     @_report_refusals

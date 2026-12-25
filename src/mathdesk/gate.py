@@ -354,6 +354,16 @@ def gated_author_submit(
         gate=gate,
     )
     res["gate"] = gate
+    reminders = []
+    if not any(f["lease_id"] == lease_id for f in db.list_failures()):
+        reminders.append(
+            f"No dead ends were logged under this lease. If any approach broke, log each one now: `mathdesk fail {lease_id} ...` "
+            "(or `log_failure`). It still works after submitting."
+        )
+    if gate["verdict"] == "accepted" and cfg.ontology_lean_path:
+        reminders.append("Run `mathdesk ontology scan` so that others see what this proof assumes and which gaps it closes.")
+    if reminders:
+        res["reminders"] = reminders
     if claimed_axioms and gate["verdict"] == "accepted" and set(claimed_axioms) - {"none"} != set(gate["axioms"]):
         res["warning"] = (
             f"The axioms you gave ({', '.join(claimed_axioms)}) differ from the gate's "

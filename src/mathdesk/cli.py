@@ -578,6 +578,33 @@ def cmd_fail(
     typer.echo(json.dumps(rec, indent=2))
 
 
+@app.command("fail-edit")
+def cmd_fail_edit(
+    failure_id: int = typer.Argument(..., help="ID of the dead end, e.g. 30."),
+    by: str = typer.Option(..., "--by", help="Your session ID or name."),
+    reason: str = typer.Option(..., "--reason", help="What was wrong with it."),
+    pattern: Optional[str] = typer.Option(None, "--pattern"),
+    strategy: Optional[str] = typer.Option(None, "--strategy"),
+    breaks_at: Optional[str] = typer.Option(None, "--breaks-at"),
+    salvage: Optional[str] = typer.Option(None, "--salvage"),
+    withdraw: bool = typer.Option(False, "--withdraw", help="Take the entry out instead of correcting it."),
+    repo: Optional[Path] = typer.Option(None, "--repo"),
+) -> None:
+    """Correct or withdraw a wrong dead end. The earlier text and the reason are kept."""
+    cfg, db = _ctx(repo)
+
+    def run():
+        rec = db.edit_failure(
+            failure_id, by=by, reason=reason, withdraw=withdraw,
+            pattern_tag=pattern, strategy=strategy, breaks_at=breaks_at, salvage=salvage,
+        )  # fmt: skip
+        LessonStore().failure_edited(cfg.project_slug, rec)
+        sync_all_views(cfg, db)
+        return rec
+
+    _ontology_call(run)
+
+
 @app.command("submit")
 def cmd_submit(
     lease_id: str = typer.Argument(...),
@@ -716,6 +743,19 @@ def cmd_ontology_support(
     """Add dead ends recorded on this desk as evidence for a lesson."""
     cfg, db = _ctx(repo)
     _ontology_call(lambda: LessonStore().support(db, cfg.project_slug, lesson_id, failure_ids=failure, by=by))
+
+
+@ontology_app.command("revise")
+def cmd_ontology_revise(
+    lesson_id: str = typer.Argument(...),
+    by: str = typer.Option(..., "--by", help="The name the lesson was proposed under."),
+    area: Optional[str] = typer.Option(None, "--area"),
+    name: Optional[str] = typer.Option(None, "--name"),
+    lesson: Optional[str] = typer.Option(None, "--lesson"),
+    withdraw: bool = typer.Option(False, "--withdraw", help="Take the lesson back instead of rewording it."),
+) -> None:
+    """Reword or withdraw a lesson you proposed, until a person has decided on it."""
+    _ontology_call(lambda: LessonStore().revise(lesson_id, by=by, withdraw=withdraw, area=area, name=name, lesson=lesson))
 
 
 @ontology_app.command("approve")

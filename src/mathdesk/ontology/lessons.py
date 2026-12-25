@@ -130,6 +130,47 @@ class LessonStore:
             self._add(conn, _number(lesson_id), project, failures, by)
         return self.get(lesson_id)
 
+    def revise(
+        self, lesson_id: str, *, by: str, withdraw: bool = False,
+        area: str | None = None, name: str | None = None, lesson: str | None = None,
+    ) -> dict[str, Any]:  # fmt: skip
+        """Let the proposer reword or withdraw a lesson that nobody has decided on yet."""
+        changes = {k: v.strip() for k, v in (("area", area), ("name", name), ("lesson", lesson)) if v is not None}
+        if withdraw == bool(changes):
+            raise LessonError("give the new text, or withdraw the lesson, but not both")
+        if not all(changes.values()):
+            raise LessonError("a lesson needs an area, a name and the lesson itself")
+        with self._open(write=True) as conn:
+            n = _number(lesson_id)
+            row = conn.execute("SELECT * FROM lessons WHERE id = ?", (n,)).fetchone()
+            if not row:
+                raise LessonError(f"no such lesson: {lesson_id}")
+            if row["status"] != "proposed":
+                raise LessonError(f"G{n} is already {row['status']}. Only a person can change it now.")
+            if row["proposed_by"] != by.strip():
+                raise LessonError(f"G{n} was proposed by {row['proposed_by']}, and only they can change it")
+            clash = conn.execute("SELECT id FROM lessons WHERE name = ? AND id != ?", (changes.get("name", ""), n)).fetchone()
+            if clash:
+                raise LessonError(f"G{clash['id']} already has this name")
+            if withdraw:
+                changes = {"status": "rejected", "decided_by": f"{by.strip()} (withdrawn)", "decided_at": iso()}
+            for col, value in changes.items():
+                conn.execute(f"UPDATE lessons SET {col} = ? WHERE id = ?", (value, n))
+        return self.get(lesson_id)
+
+    def failure_edited(self, project: str, failure: dict[str, Any]) -> None:
+        """Keep the evidence in step with a dead end that was corrected or withdrawn."""
+        if not self.path.is_file():
+            return
+        with self._open(write=True) as conn:
+            if failure["withdrawn"]:
+                conn.execute("DELETE FROM evidence WHERE project = ? AND failure_id = ?", (project, failure["id"]))
+            else:
+                conn.execute(
+                    "UPDATE evidence SET pattern_tag = ?, breaks_at = ? WHERE project = ? AND failure_id = ?",
+                    (failure["pattern_tag"], failure["breaks_at"], project, failure["id"]),
+                )
+
     def decide(self, lesson_id: str, *, approve: bool, by: str) -> dict[str, Any]:
         """A person's decision. Approval also needs evidence from enough different problems."""
         if not by.strip():
