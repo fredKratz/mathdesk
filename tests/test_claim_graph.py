@@ -320,3 +320,26 @@ def test_a_changed_dependency_outside_the_claims_means_reading_everything(projec
     for name in ("A", "B", "C", "D", "E"):
         write(name, FILES[name])
     assert len(_scan(tmp_path, first)[1]) == 5
+
+
+def test_an_assumption_proved_in_the_same_file_is_closed(project):
+    tmp_path, write = project
+    write("F", """
+namespace F
+def Rem : Prop := ∀ n : Nat, n ≤ n + 1
+def Hard : Prop := ∀ n : Nat, n ≤ n * n
+theorem main_of (R : Rem) (H : Hard) : 3 ≤ 3 + 1 ∧ 3 ≤ 3 * 3 := ⟨R 3, H 3⟩
+theorem rem : Rem := fun n => Nat.le_succ n
+theorem hard_of (h : ∀ n : Nat, 0 < n → n ≤ n * n) (z : 0 ≤ 0 * 0) : Hard := fun n => by
+  cases n with
+  | zero => exact z
+  | succ k => exact h (k + 1) (Nat.succ_pos k)
+end F
+""")
+    record, _ = _scan(tmp_path, claims=[ClaimSource("F", "F", ["F.main_of"])])
+    graph = build_graph([ClaimSource("F", "F", ["F.main_of"])], record["data"])
+    # Only a complete proof counts: `hard_of` still needs something, so it shows nothing new.
+    assert {h["name"]: (h["state"], [b["theorem"] for b in h["by"]]) for h in graph["hypotheses"]} == {
+        "R": ("discharged", ["F.rem"]), "H": ("open", []),
+    }  # fmt: skip
+    assert graph["links"] == []

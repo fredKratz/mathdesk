@@ -195,6 +195,8 @@ def build_local(cfg: ProjectConfig, db: DeskDB) -> dict[str, Any]:
              "closed_by": full, "partly_by": [] if full else by}
         )  # fmt: skip
         for b in full or by:
+            if b["claim"] == h["claim"]:
+                continue
             closes = nodes[b["claim"]]["closes"]
             item = {"claim": h["claim"], "name": h["name"], "fully": not b["needs"]}
             if item not in closes:
