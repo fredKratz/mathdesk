@@ -251,3 +251,115 @@ def run_repo_gate1(
     ok = all(r["verdict"] == "accepted" for r in results)
     return {"verdict": "accepted" if ok else "rejected", "files": results}
 
+
+_LEAN_DIAG_START_RE = re.compile(r"^[^:\s][^:]*:\d+:\d+:\s*(error|warning):", re.MULTILINE)
+_LINE_COL_RE = re.compile(r"[^\s:]+:\d+:\d+:")
+
+
+def parse_lean_errors(output: str, *, max_blocks: int = 3, max_chars: int = 3000) -> dict[str, Any]:
+    """Extract the first `max_blocks` Lean compiler error blocks (+ goal state) and a stable error hash.
+
+    Used by `mathdesk run-check` for token hygiene and `same_error_cap` progress-based early stopping.
+    """
+    text = (output or "").strip()
+    if not text:
+        return {
+            "error_count": 0,
+            "sorry_count": 0,
+            "error_hash": "",
+            "error_blocks": [],
+            "truncated_output": "",
+            "raw_bytes": 0,
+            "truncated_bytes": 0,
+        }
+
+    matches = list(_LEAN_DIAG_START_RE.finditer(text))
+    error_blocks: list[str] = []
+    sorry_count = len(re.findall(r"\bdeclaration uses 'sorry'\b|\bsorry\b", text))
+
+    if matches:
+        for idx, m in enumerate(matches):
+            if m.group(1) != "error":
+                continue
+            start = m.start()
+            end = matches[idx + 1].start() if idx + 1 < len(matches) else len(text)
+            block = text[start:end].strip()
+            if block:
+                error_blocks.append(block)
+    else:
+        # Fallback when Lean prints an unstructured fatal error
+        if "error" in text.lower():
+            error_blocks.append(text[:max_chars])
+
+    kept = error_blocks[: max(1, int(max_blocks))]
+    truncated = "\n\n".join(kept)
+    if len(truncated) > max_chars:
+        truncated = truncated[: max_chars - 15].rstrip() + "\n... [truncated]"
+
+    # Normalize file paths + line/column numbers so identical semantic errors hash identically
+    normalized_blocks = [_LINE_COL_RE.sub("<loc>:", b) for b in kept]
+    norm_payload = "\n---\n".join(normalized_blocks).strip()
+    error_hash = hashlib.sha256(norm_payload.encode("utf-8")).hexdigest()[:16] if norm_payload else ""
+
+    return {
+        "error_count": len(error_blocks),
+        "sorry_count": sorry_count,
+        "error_hash": error_hash,
+        "error_blocks": kept,
+        "truncated_output": truncated,
+        "raw_bytes": len(text.encode("utf-8")),
+        "truncated_bytes": len(truncated.encode("utf-8")),
+    }
+
+
+def run_lean_check(
+    repo_root: Path,
+    lean_file: str,
+    *,
+    lean_project: Path | None = None,
+    max_error_blocks: int = 3,
+) -> dict[str, Any]:
+    """Run a token-hygienic Lean check (`mathdesk run-check`), truncating output to the first 3 error blocks."""
+    proof_path = repo_root / lean_file
+    if not proof_path.is_file():
+        return {
+            "ok": False,
+            "lean_file": lean_file,
+            "error_count": 1,
+            "sorry_count": 0,
+            "error_hash": hashlib.sha256(f"missing:{lean_file}".encode("utf-8")).hexdigest()[:16],
+            "truncated_output": f"Lean file not found: {lean_file}",
+            "raw_bytes": 0,
+            "truncated_bytes": 0,
+        }
+
+    lake_bin = _find_bin("lake")
+    if lake_bin is None:
+        return {
+            "ok": False,
+            "lean_file": lean_file,
+            "error_count": 1,
+            "sorry_count": 0,
+            "error_hash": "missing-lake",
+            "truncated_output": "lake binary not found in PATH or ~/.elan/bin",
+            "raw_bytes": 0,
+            "truncated_bytes": 0,
+        }
+
+    workspace = lean_project or repo_root
+    res = subprocess.run(
+        [lake_bin, "env", "lean", str(proof_path.resolve())],
+        cwd=workspace,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    combined = "\n".join(part for part in (res.stdout, res.stderr) if part).strip()
+    parsed = parse_lean_errors(combined, max_blocks=max_error_blocks)
+    return {
+        "ok": res.returncode == 0 and parsed["error_count"] == 0,
+        "returncode": res.returncode,
+        "lean_file": lean_file,
+        **parsed,
+    }
+

@@ -1,0 +1,281 @@
+"""Layer 1 CI Invariant Tests for Deterministic Routing, Quota Pacing, Guardrails & Token Hygiene."""
+
+from __future__ import annotations
+
+import json
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+
+import pytest
+
+from mathdesk.config import ProjectConfig
+from mathdesk.db import DeskDB, IndependenceError
+from mathdesk.hooks.guard import check_tool_use
+from mathdesk.hooks.tracer import load_trace
+from mathdesk.lean import parse_lean_errors
+from mathdesk.learning.router import (
+    build_handoff_digest,
+    compute_task_score,
+    route_next_task,
+    should_stop_worker,
+    should_trigger_strategist,
+)
+from mathdesk.models import Role, TaskStatus
+
+
+def _make_desk(tmp_path: Path, **cfg_overrides) -> tuple[ProjectConfig, DeskDB]:
+    repo = tmp_path / "repo"
+    vault = tmp_path / "vault"
+    repo.mkdir(parents=True, exist_ok=True)
+    vault.mkdir(parents=True, exist_ok=True)
+    cfg = ProjectConfig(
+        project_name="Router Test",
+        project_slug="router-test",
+        repo_root=str(repo),
+        vault_project_dir=str(vault),
+        strict_cross_model_review=True,
+        stateless_strategist=True,
+        **cfg_overrides,
+    )
+    cfg.save()
+    db = DeskDB(cfg.db_path, strict_cross_model=cfg.strict_cross_model_review)
+    return cfg, db
+
+
+def test_role_isolation_and_nested_cli_blocking(tmp_path: Path) -> None:
+    cfg, db = _make_desk(tmp_path)
+    db.register_agent_session(
+        session_id="strat-1", model_id="claude-opus-4", agent_harness="claude-code", pinned_role="strategist"
+    )
+    t_auth = db.create_task("author", "Prove L36 lemma", subkind="formalize")
+
+    # Strategist cannot lease author/explorer/reviewer work
+    with pytest.raises(IndependenceError):
+        route_next_task(
+            cfg,
+            db,
+            model_id="claude-opus-4",
+            agent_harness="claude-code",
+            session_id="strat-1",
+            preferred_role="author",
+        )
+
+    # Strategist lease cannot edit repository files when stateless_strategist=True
+    t_strat = db.create_task("strategist", "Plan next sprint", subkind="plan")
+    leased = route_next_task(
+        cfg,
+        db,
+        model_id="claude-opus-4",
+        agent_harness="claude-code",
+        session_id="strat-1",
+        task_id=t_strat["id"],
+    )
+    assert leased["assigned"] is True
+    ok, reason = check_tool_use(
+        cfg,
+        db,
+        tool_name="write_file",
+        tool_input={"path": str(cfg.repo_path / "worklog" / "notes.md"), "content": "hi"},
+        lease_id=leased["lease"]["id"],
+    )
+    assert not ok and "read/ticket-only" in reason
+
+    # Guard blocks nested agent CLI spawning (`claude`, `gemini`, `codex`)
+    for nested_cmd in (
+        "claude --print 'solve this'",
+        "echo ok && gemini -p 'explore'",
+        "codex exec 'fix lean'",
+    ):
+        ok_cmd, msg_cmd = check_tool_use(
+            cfg, db, tool_name="bash", tool_input={"command": nested_cmd}, lease_id=leased["lease"]["id"]
+        )
+        assert not ok_cmd and "Nested agent CLI spawning" in msg_cmd
+    assert t_auth["status"] == TaskStatus.OPEN
+
+
+def test_reviewer_independence_enforced(tmp_path: Path) -> None:
+    cfg, db = _make_desk(tmp_path)
+    db.upsert_claim("L36", "l36", "Simple 3-vc 4/3", lean_file="work/L36/Lemma.lean")
+    # Record claude as author in provenance
+    with db.transaction() as conn:
+        conn.execute(
+            """
+            INSERT INTO provenance (claim_id, action, role, model_id, model_family, agent_harness, session_id, commit_sha, created_at)
+            VALUES ('L36', 'author_submit', 'author', 'claude-sonnet-4', 'claude', 'claude-code', 'auth-s1', '', '2026-12-26T00:00:00+00:00')
+            """
+        )
+    db.create_task("reviewer", "Gate 2 review L36", claim_id="L36", subkind="gate2", exclude_models=["claude"])
+
+    # Claude cannot lease its own review
+    res_claude = route_next_task(
+        cfg,
+        db,
+        model_id="claude-sonnet-4",
+        agent_harness="claude-code",
+        session_id="rev-claude-1",
+        preferred_role="reviewer",
+    )
+    assert res_claude["assigned"] is False
+
+    # Gemini (different model family) succeeds
+    res_gemini = route_next_task(
+        cfg,
+        db,
+        model_id="gemini-neon-medium",
+        agent_harness="gemini-cli",
+        session_id="rev-gemini-1",
+        preferred_role="reviewer",
+    )
+    assert res_gemini["assigned"] is True
+    assert res_gemini["lease"]["role"] == Role.REVIEWER
+
+
+def test_quota_backoff_spillover_and_reserve_band(tmp_path: Path) -> None:
+    cfg, db = _make_desk(
+        tmp_path,
+        quota_5h_tokens={"gemini": 100_000, "claude": 100_000, "gpt": 100_000},
+        quota_soft_cap_pct=0.80,
+    )
+    # Burn 85% of Gemini's 5h quota -> above 80% soft cap
+    db.record_quota_usage("gemini", model_id="gemini-neon", tokens_in=85_000, tokens_out=0)
+
+    t_exp = db.create_task("explorer", "Run E41 experiment", subkind="experiment")
+
+    # Tier 1 explorer on Gemini gets status: backoff + spillover suggestion (claude:sonnet)
+    res_back = route_next_task(
+        cfg, db, model_id="gemini-neon", agent_harness="gemini-cli", session_id="exp-g1"
+    )
+    assert res_back["assigned"] is False
+    assert res_back["status"] == "backoff"
+    assert res_back["fallback_provider"] == "claude:sonnet"
+
+    # Codex/GPT is excluded from Tier 1 explorer under cascade_v1
+    res_codex = route_next_task(
+        cfg, db, model_id="gpt-5-codex", agent_harness="codex", session_id="exp-c1"
+    )
+    assert res_codex["assigned"] is False
+    assert res_codex["status"] == "backoff"
+
+    # Claude (under soft cap) picks up the spillover task cleanly
+    res_claude = route_next_task(
+        cfg, db, model_id="claude-sonnet-4", agent_harness="claude-code", session_id="exp-cl1"
+    )
+    assert res_claude["assigned"] is True
+    assert res_claude["task"]["id"] == t_exp["id"]
+
+    # Reserve band: Gemini at 85% (above soft cap, below 100%) IS still permitted for Gate 2 review & Tier 3 escalation
+    t_rev = db.create_task("reviewer", "Gate 2 review", subkind="gate2")
+    res_rev = route_next_task(
+        cfg, db, model_id="gemini-neon", agent_harness="gemini-cli", session_id="rev-g2"
+    )
+    assert res_rev["assigned"] is True
+    assert res_rev["task"]["id"] == t_rev["id"]
+
+
+def test_priority_ordering_and_sticky_cache_affinity(tmp_path: Path) -> None:
+    cfg, db = _make_desk(tmp_path)
+    t_exp = db.create_task("explorer", "Low priority explore", subkind="experiment", priority=80)
+    t_auth1 = db.create_task("author", "Tier 1 formalize", subkind="formalize", priority=50)
+    t_auth2 = db.create_task("author", "Tier 2 escalated", subkind="formalize", priority=50, current_tier=2)
+    t_pol = db.create_task("policy_author", "Fix CI", subkind="ci", priority=50)
+    t_rev = db.create_task("reviewer", "Gate 2 review", subkind="gate2", priority=50)
+
+    # Strict role priority: reviewer > policy_author > author(escalated) > author(tier1) > explorer
+    scores = [
+        compute_task_score(t, "claude")
+        for t in (t_rev, t_pol, t_auth2, t_auth1, t_exp)
+    ]
+    assert scores == sorted(scores, reverse=True)
+
+    # Sticky cache affinity breaks ties in favor of warm prefix provider
+    t_warm = db.create_task("author", "Warm file", subkind="formalize", priority=50, last_model_family="claude")
+    t_cold = db.create_task("author", "Cold file", subkind="formalize", priority=50, last_model_family="gemini")
+    assert compute_task_score(t_warm, "claude") > compute_task_score(t_cold, "claude")
+
+
+def test_finite_termination_and_handoff_digest_cap(tmp_path: Path) -> None:
+    cfg, db = _make_desk(tmp_path)
+    task = db.create_task("author", "Hard lemma", subkind="formalize", current_tier=1, max_tier=3)
+
+    # Handoff digest is strictly capped at <= 2048 bytes
+    huge_digest = build_handoff_digest(
+        git_diff_summary="x" * 3000,
+        errors=["error " + "y" * 2000] * 5,
+        tried_strategies=["simp " + "z" * 1000] * 10,
+    )
+    assert len(huge_digest.encode("utf-8")) <= 2048
+
+    # Tier 1 -> Tier 2 -> Tier 3 -> blocked_needs_strategy (finite termination)
+    r1 = db.escalate_task(task["id"], handoff_digest=huge_digest, reason="same_error_cap", failed_model_family="claude")
+    assert r1["escalated"] is True and r1["task"]["current_tier"] == 2
+    r2 = db.escalate_task(task["id"], handoff_digest=huge_digest, reason="turn_cap", failed_model_family="claude")
+    assert r2["escalated"] is True and r2["task"]["current_tier"] == 3
+    r3 = db.escalate_task(task["id"], handoff_digest=huge_digest, reason="tier3_failed", failed_model_family="gpt")
+    assert r3["escalated"] is False
+    assert r3["blocked"] is True
+    assert r3["task"]["status"] == TaskStatus.BLOCKED_NEEDS_STRATEGY
+    assert r3["strategist_task"] is not None
+    assert r3["strategist_task"]["role"] == Role.STRATEGIST
+
+    trig, trig_reason = should_trigger_strategist(db)
+    assert trig is True and "blocked_needs_strategy" in trig_reason
+
+
+def test_concurrency_safety_single_lease(tmp_path: Path) -> None:
+    cfg, db = _make_desk(tmp_path)
+    task = db.create_task("explorer", "Single contested task", subkind="experiment")
+
+    def _try_lease(idx: int) -> bool:
+        try:
+            res = route_next_task(
+                cfg,
+                db,
+                model_id="gemini-neon",
+                agent_harness="gemini-cli",
+                session_id=f"worker-{idx}",
+                task_id=task["id"],
+            )
+            return bool(res.get("assigned"))
+        except Exception:
+            return False
+
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        outcomes = list(pool.map(_try_lease, range(8)))
+
+    assert sum(outcomes) == 1
+
+
+def test_progress_stopping_lean_error_hash_and_telemetry(tmp_path: Path) -> None:
+    cfg, db = _make_desk(tmp_path)
+    sample_err = "\n".join(
+        [
+            "work/L36/Lemma.lean:100:4: error: unsolved goals\n⊢ 3 * tourCost c p ≤ 4 * fractionalCost c x",
+            "work/L36/Lemma.lean:140:2: error: type mismatch\n  h",
+            "work/L36/Lemma.lean:190:2: error: unknown identifier 'foo'",
+            "work/L36/Lemma.lean:220:2: error: fourth error should be truncated",
+        ]
+    )
+    parsed = parse_lean_errors(sample_err, max_blocks=3)
+    assert parsed["error_count"] == 4
+    assert len(parsed["error_blocks"]) == 3
+    assert "fourth error" not in parsed["truncated_output"]
+
+    # Same semantic error at shifted line numbers produces identical hash
+    shifted = sample_err.replace(":100:4:", ":105:4:").replace(":140:2:", ":145:2:").replace(":190:2:", ":195:2:")
+    assert parse_lean_errors(shifted, max_blocks=3)["error_hash"] == parsed["error_hash"]
+
+    # Progress-based stopping: decreasing error lines grants grace; identical error hash twice aborts
+    stop1, reason1 = should_stop_worker(turn_count=6, turn_cap=6, same_error_count=1, same_error_cap=2, progress_made=True)
+    assert not stop1 and reason1 == "continue"
+    stop2, reason2 = should_stop_worker(turn_count=3, turn_cap=6, same_error_count=2, same_error_cap=2, progress_made=False)
+    assert stop2 and reason2 == "same_error_cap"
+
+    # Shadow telemetry written on route_next_task
+    task = db.create_task("author", "Telemetry test", subkind="tactic_fix")
+    leased = route_next_task(cfg, db, model_id="gemini-neon", agent_harness="gemini-cli", session_id="tel-1")
+    assert leased["assigned"] is True
+    events = load_trace(cfg.traces_dir, leased["lease"]["run_id"])
+    router_events = [e for e in events if e["event"] == "router_decision"]
+    assert len(router_events) == 1
+    assert router_events[0]["task_id"] == task["id"]
+    assert router_events[0]["tier"] == 1

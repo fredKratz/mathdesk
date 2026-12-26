@@ -35,6 +35,21 @@ class TaskStatus(StrEnum):
     COMPLETED = "completed"
     CANCELLED = "cancelled"
     BLOCKED = "blocked"
+    BLOCKED_NEEDS_STRATEGY = "blocked_needs_strategy"
+
+
+class TaskSubkind(StrEnum):
+    DEFAULT = ""
+    TACTIC_FIX = "tactic_fix"
+    FORMALIZE = "formalize"
+    EXPERIMENT = "experiment"
+    LIT_CHECK = "lit_check"
+    CI = "ci"
+    TOOLCHAIN = "toolchain"
+    MANUSCRIPT = "manuscript"
+    GATE2 = "gate2"
+    PLAN = "plan"
+    UNBLOCK = "unblock"
 
 
 class Verdict(StrEnum):

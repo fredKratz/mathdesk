@@ -1393,3 +1393,80 @@ def cmd_h2_inspect(
         console.print(f"[red]Unknown component:[/red] {component}")
         raise typer.Exit(code=1)
     console.print(eff["components"][component])
+
+
+@app.command("run-check")
+def cmd_run_check(
+    lean_file: str = typer.Argument(..., help="Repo-relative Lean file path to check."),
+    task_id: Optional[str] = typer.Option(None, "--task-id", help="Optional task ID for progress & same_error_cap tracking."),
+    max_blocks: int = typer.Option(3, "--max-blocks", help="Maximum compiler error blocks to return."),
+    repo: Optional[Path] = typer.Option(None, "--repo"),
+) -> None:
+    """Run a token-hygienic Lean check (truncated to first 3 error blocks + goal state) and hash errors."""
+    from mathdesk.lean import run_lean_check
+    from mathdesk.learning.router import get_caps_for_task, should_stop_worker
+
+    cfg, db = _ctx(repo)
+    res = run_lean_check(cfg.repo_path, lean_file, max_error_blocks=max_blocks)
+    if task_id:
+        prog = db.record_task_check_progress(
+            task_id,
+            error_hash=res["error_hash"],
+            error_lines=res["error_count"] + res["sorry_count"],
+        )
+        tasks = [t for t in db.list_tasks() if t["id"] == task_id]
+        if tasks:
+            t = tasks[0]
+            caps = get_caps_for_task(t["role"], t.get("subkind", ""))
+            stop, stop_reason = should_stop_worker(
+                turn_count=prog["turn_count"],
+                turn_cap=int(caps["turn_cap"] or 8),
+                same_error_count=prog["same_error_count"],
+                same_error_cap=cfg.same_error_cap,
+                progress_made=prog["progress_made"],
+            )
+            prog["should_stop"] = stop
+            prog["stop_reason"] = stop_reason
+        res["progress"] = prog
+    typer.echo(json.dumps(res, indent=2))
+    if not res["ok"]:
+        raise typer.Exit(code=1)
+
+
+@app.command("propose")
+def cmd_propose_followup(
+    role: str = typer.Option(..., "--role", help="Target role for proposed follow-up task."),
+    reason: str = typer.Option(..., "--reason", help="Why this follow-up work is needed."),
+    claim: Optional[str] = typer.Option(None, "--claim", help="Optional claim ID."),
+    subkind: str = typer.Option("", "--subkind", help="Optional routing subkind (tactic_fix, formalize, experiment, ...)."),
+    session: str = typer.Option("", "--session", help="Caller session ID."),
+    model: str = typer.Option("", "--model", help="Caller model ID."),
+    repo: Optional[Path] = typer.Option(None, "--repo"),
+) -> None:
+    """Queue a follow-up proposal for the next stateless strategist pass (no nested CLI spawning)."""
+    _, db = _ctx(repo)
+    rec = db.propose_followup(
+        role=role,
+        reason=reason,
+        claim_id=claim,
+        subkind=subkind,
+        proposer_session=session,
+        proposer_model=model,
+    )
+    typer.echo(json.dumps(rec, indent=2))
+
+
+@app.command("quota")
+def cmd_quota(
+    provider: Optional[str] = typer.Option(None, "--provider", help="Filter to one provider (claude, gpt, gemini)."),
+    repo: Optional[Path] = typer.Option(None, "--repo"),
+) -> None:
+    """Display rolling 5h and 7d quota headroom across providers."""
+    cfg, db = _ctx(repo)
+    provs = [provider] if provider else list(dict.fromkeys(cfg.models or ["claude", "gpt", "gemini"]))
+    out = {}
+    for p in provs:
+        lim5 = int(cfg.quota_5h_tokens.get(p, 2_000_000))
+        lim7 = int(cfg.quota_7d_tokens.get(p, 20_000_000))
+        out[p] = db.get_quota_headroom(p, limit_5h=lim5, limit_7d=lim7, soft_cap_pct=cfg.quota_soft_cap_pct)
+    typer.echo(json.dumps(out, indent=2))

@@ -113,7 +113,13 @@ def install_agent_cli_hooks(config: ProjectConfig, mathdesk_bin: str = "mathdesk
             "AfterTool": [
                 {"matcher": "*", "command": f"{mathdesk_bin} hook post-tool"}
             ],
-        }
+        },
+        "mcpServers": {
+            "mathdesk": {
+                "command": mathdesk_bin,
+                "args": ["mcp", "--repo", str(config.repo_path)],
+            }
+        },
     }
     gemini_settings.write_text(json.dumps(gemini_data, indent=2) + "\n", encoding="utf-8")
     installed.append(gemini_settings)
@@ -129,5 +135,15 @@ def install_agent_cli_hooks(config: ProjectConfig, mathdesk_bin: str = "mathdesk
     }
     mcp_json.write_text(json.dumps(mcp_data, indent=2) + "\n", encoding="utf-8")
     installed.append(mcp_json)
+
+    codex_cfg = config.repo_path / ".codex" / "config.toml"
+    codex_cfg.parent.mkdir(parents=True, exist_ok=True)
+    codex_cfg.write_text(
+        "[mcp_servers.mathdesk]\n"
+        f'command = "{mathdesk_bin}"\n'
+        f'args = ["mcp", "--repo", "{config.repo_path}"]\n',
+        encoding="utf-8",
+    )
+    installed.append(codex_cfg)
 
     return installed

@@ -28,6 +28,10 @@ FORBIDDEN_SHELL_PATTERNS = [
         re.compile(r"\bmathdesk\s+ontology\s+(approve|reject)\b|/api/ontology/lessons/"),
         "Only a person decides on a lesson; agents may propose one or add evidence.",
     ),
+    (
+        re.compile(r"(?:^|[;&|]\s*|\$\(\s*|\benv\s+\S+\s*)(?:claude|gemini|codex)\b"),
+        "Nested agent CLI spawning (`claude`/`gemini`/`codex`) is blocked; use `mathdesk propose` to queue follow-up work for the deterministic router.",
+    ),
 ]
 
 HUMAN_SIGNOFF_TRUE_RE = re.compile(r"human_signoff\s*:\s*true\b", re.IGNORECASE)
@@ -115,11 +119,12 @@ def check_tool_use(
             return False, f"Atomicity violation: cannot edit proof file `{rel_repo}` on policy branch `{branch}`."
 
         # Lease-scoped role & path locks
-        if lease and lease["role"] == Role.STRATEGIST and _is_proof_lean_path(rel_repo):
-            return (
-                False,
-                f"Swarm violation: strategist lease `{lease['id']}` cannot edit proof file `{rel_repo}` directly; spawn an author subagent instead.",
-            )
+        if lease and lease["role"] == Role.STRATEGIST:
+            if config.stateless_strategist or _is_proof_lean_path(rel_repo):
+                return (
+                    False,
+                    f"Swarm violation (role isolation): strategist lease `{lease['id']}` is read/ticket-only and cannot edit repository file `{rel_repo}`.",
+                )
         if lease and lease["allowed_paths"]:
             if not any(rel_repo == p or rel_repo.startswith(p) for p in lease["allowed_paths"]):
                 return (

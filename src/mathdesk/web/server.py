@@ -198,6 +198,11 @@ DASHBOARD_HTML = """<!doctype html>
     box-shadow: 0 24px 80px rgba(0,0,0,0.8);
     display: flex; flex-direction: column;
   }
+  .tl-close-float {
+    display: none; position: sticky; top: 8px; align-self: flex-end; z-index: 90;
+    margin-bottom: 8px;
+  }
+  .graph-frame.expanded .tl-close-float { display: inline-flex; }
   .graph-frame.expanded .graph-viewport { flex: 1; height: auto; max-height: none; }
   .graph-viewport {
     width: 100%; height: 420px; overflow: hidden; cursor: grab; position: relative;
@@ -407,6 +412,13 @@ DASHBOARD_HTML = """<!doctype html>
 </nav>
 
 <main class="wrap">
+  <div id="checkpoint-banner" style="display:none;background:var(--amber-bg);border:1px solid rgba(251,191,36,0.55);border-radius:10px;padding:12px 16px;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap">
+    <div>
+      <strong class="mono" style="color:var(--amber);font-size:12px" id="checkpoint-banner-title">SWARM PAUSED / CHECKPOINT REACHED</strong>
+      <div class="muted" style="font-size:12.5px;margin-top:2px" id="checkpoint-banner-msg">Execution workers are paused pending your review.</div>
+    </div>
+    <button class="btn btn-emerald btn-sm" onclick="resumeSwarmCheckpoint()">▶ Resume Swarm (+Reset Checkpoint)</button>
+  </div>
   <section class="kpi-strip" id="kpis"></section>
 
   <!-- VIEW 0: L0 GLOBAL HUB -->
@@ -500,10 +512,45 @@ DASHBOARD_HTML = """<!doctype html>
     <section class="panel">
       <div class="panel-head">
         <div class="row">
+          <h2 class="panel-title">Swarm Controls & Budget Guard (Live Across All MCP Agents)</h2>
+          <span class="pill" id="ctrl-status-pill">active</span>
+        </div>
+        <div class="row">
+          <button class="btn btn-sm" id="btn-pause-swarm" onclick="toggleSwarmPause()">⏸ Pause Swarm</button>
+          <button class="btn btn-emerald btn-sm" onclick="resumeSwarmCheckpoint()">▶ Reset Checkpoint</button>
+        </div>
+      </div>
+      <div class="panel-body">
+        <div class="row" style="gap:16px;flex-wrap:wrap;align-items:flex-end">
+          <div>
+            <div class="muted mono" style="font-size:10px;text-transform:uppercase;margin-bottom:4px">Max Concurrent Workers (0 = unlimited)</div>
+            <input id="ctrl-max-leases" type="number" min="0" max="50" value="6" style="width:110px;background:#10100f;color:var(--ink);border:1px solid var(--hairline-strong);border-radius:7px;padding:6px 9px;font-family:var(--font-mono);font-size:12px" />
+          </div>
+          <div>
+            <div class="muted mono" style="font-size:10px;text-transform:uppercase;margin-bottom:4px">Strategy Audit Every N Leases (0 = off)</div>
+            <input id="ctrl-checkpoint-n" type="number" min="0" max="500" value="0" style="width:110px;background:#10100f;color:var(--ink);border:1px solid var(--hairline-strong);border-radius:7px;padding:6px 9px;font-family:var(--font-mono);font-size:12px" />
+          </div>
+          <label class="row" style="gap:6px;cursor:pointer;padding-bottom:6px">
+            <input id="ctrl-red-team" type="checkbox" checked />
+            <span class="mono" style="font-size:11.5px">Auto Red-Team Strategist Proposals</span>
+          </label>
+          <button class="btn btn-primary btn-sm" onclick="saveSwarmControls()">Save Limits</button>
+          <span class="muted mono" id="ctrl-meter" style="font-size:11px;margin-left:auto">0 active · 0 since checkpoint</span>
+        </div>
+      </div>
+    </section>
+
+    <section class="panel">
+      <div class="panel-head">
+        <div class="row">
           <h2 class="panel-title">Connected Agents by Role (Persisted in Desk SQLite)</h2>
           <span class="pill">Survives session restarts & MCP reconnects</span>
         </div>
-        <button class="btn btn-sm" onclick="openRoleGuide()">? Role Guide</button>
+        <div class="row">
+          <button class="btn btn-sm" id="btn-roster-history" onclick="toggleRosterHistory()">Show History</button>
+          <button class="btn btn-sm" onclick="reapStaleAgents()" data-tip="Expire overdue leases and close abandoned subagent sessions immediately.">Reap Stale</button>
+          <button class="btn btn-sm" onclick="openRoleGuide()">? Role Guide</button>
+        </div>
       </div>
       <div class="panel-body">
         <div class="agent-cards" id="role-lanes"></div>
@@ -589,6 +636,19 @@ DASHBOARD_HTML = """<!doctype html>
         </div>
       </div>
     </section>
+
+    <section class="panel">
+      <div class="panel-head">
+        <div class="row">
+          <h2 class="panel-title">Internal Agent Message Board (Findings, Handoffs & Peer Spawns)</h2>
+          <span class="pill" id="team-notes-pill">0 notes</span>
+        </div>
+        <span class="muted mono">agent ↔ agent Desk notes</span>
+      </div>
+      <div class="panel-body">
+        <div id="team-notes-board"></div>
+      </div>
+    </section>
   </div>
 
   <!-- VIEW 3: AGENTS & LEARNED ROLES -->
@@ -600,7 +660,11 @@ DASHBOARD_HTML = """<!doctype html>
         <div class="panel-head">
           <h2 class="panel-title">Learned Model × Role Affinity (UCB1 Bandit)</h2>
           <div class="row">
-            <button class="btn btn-sm" onclick="openRoleGuide()">? Role Guide</button>
+            <div class="row">
+          <button class="btn btn-sm" id="btn-roster-history" onclick="toggleRosterHistory()">Show History</button>
+          <button class="btn btn-sm" onclick="reapStaleAgents()" data-tip="Expire overdue leases and close abandoned subagent sessions immediately.">Reap Stale</button>
+          <button class="btn btn-sm" onclick="openRoleGuide()">? Role Guide</button>
+        </div>
             <span class="muted mono">auto-evolves from outcomes</span>
           </div>
         </div>
@@ -686,6 +750,7 @@ DASHBOARD_HTML = """<!doctype html>
       </div>
       <div class="panel-body">
         <div class="graph-frame" id="timeline-frame" style="padding:10px;max-height:540px;overflow:auto">
+          <button class="btn btn-sm tl-close-float" onclick="toggleTimelineExpand()">✕ Close Fullscreen (Esc)</button>
           <svg id="svg-timeline" viewBox="0 0 1120 220" preserveAspectRatio="xMinYMin meet" style="display:block"></svg>
         </div>
       </div>
@@ -1656,6 +1721,62 @@ function openRoleGuide() {
   openModal('MATHDESK ROLE GUIDE', 'Agent Roles & Guardrails', html);
 }
 
+let showRosterHistory = false;
+
+function toggleRosterHistory() {
+  showRosterHistory = !showRosterHistory;
+  const btn = document.getElementById('btn-roster-history');
+  if (btn) btn.textContent = showRosterHistory ? 'Active Only' : 'Show History';
+  if (latestState) renderState(latestState);
+}
+
+let controlsDirty = false;
+async function saveSwarmControls() {
+  const maxL = parseInt(document.getElementById('ctrl-max-leases').value || '0', 10);
+  const cpN = parseInt(document.getElementById('ctrl-checkpoint-n').value || '0', 10);
+  const rt = document.getElementById('ctrl-red-team').checked;
+  const res = await fetch('/api/controls', {
+    method: 'POST',
+    headers: {'Content-Type': 'application/json'},
+    body: JSON.stringify({max_active_leases: maxL, checkpoint_every_n_leases: cpN, require_red_team: rt})
+  });
+  if (res.ok) {
+    controlsDirty = false;
+    toast(`Saved swarm limits: max ${maxL || '∞'} workers, checkpoint every ${cpN || 'off'} leases`);
+    await refresh();
+  }
+}
+
+async function toggleSwarmPause() {
+  const paused = !(latestState && latestState.controls && latestState.controls.swarm_paused);
+  const res = await fetch('/api/controls', {
+    method: 'POST',
+    headers: {'Content-Type': 'application/json'},
+    body: JSON.stringify({swarm_paused: paused})
+  });
+  if (res.ok) {
+    toast(paused ? 'Swarm paused — no new execution leases will be issued' : 'Swarm resumed');
+    await refresh();
+  }
+}
+
+async function resumeSwarmCheckpoint() {
+  const res = await fetch('/api/controls/resume', {method: 'POST'});
+  if (res.ok) {
+    toast('Checkpoint reset & swarm resumed');
+    await refresh();
+  }
+}
+
+async function reapStaleAgents() {
+  const res = await fetch('/api/agents/reap', {method: 'POST'});
+  if (res.ok) {
+    const d = await res.json();
+    toast(`Reaped ${d.expired_leases} expired lease(s) & ${d.closed_sessions} stale session(s)`);
+    await refresh();
+  }
+}
+
 async function setAgentRole(sessionId, pinnedRole) {
   const res = await fetch('/api/agents/' + encodeURIComponent(sessionId) + '/role', {
     method: 'POST',
@@ -1769,6 +1890,35 @@ function renderState(s) {
   }
   renderBreadcrumb();
   document.getElementById('mode-pill').textContent = `mode: ${s.mode || 'research'}`;
+  const ctrl = s.controls || {};
+  const banner = document.getElementById('checkpoint-banner');
+  if (banner) {
+    if (ctrl.swarm_paused) {
+      banner.style.display = 'flex';
+      document.getElementById('checkpoint-banner-title').textContent = 'SWARM PAUSED BY HUMAN CONTROL';
+      document.getElementById('checkpoint-banner-msg').textContent =
+        'New execution worker leases are paused while Strategists remain available. Click Resume when ready.';
+    } else {
+      banner.style.display = 'none';
+    }
+  }
+  const ctrlPill = document.getElementById('ctrl-status-pill');
+  if (ctrlPill) ctrlPill.textContent = ctrl.swarm_paused ? 'PAUSED' : 'RUNNING';
+  const pauseBtn = document.getElementById('btn-pause-swarm');
+  if (pauseBtn) pauseBtn.textContent = ctrl.swarm_paused ? '▶ Resume Swarm' : '⏸ Pause Swarm';
+  const meter = document.getElementById('ctrl-meter');
+  if (meter) {
+    const capTxt = ctrl.max_active_leases > 0 ? `${ctrl.active_exec_leases}/${ctrl.max_active_leases}` : `${ctrl.active_exec_leases}/∞`;
+    const cpTxt = ctrl.checkpoint_every_n_leases > 0 ? `${ctrl.leases_since_checkpoint}/${ctrl.checkpoint_every_n_leases}` : `${ctrl.leases_since_checkpoint} (off)`;
+    meter.textContent = `workers: ${capTxt} · checkpoint: ${cpTxt}`;
+  }
+  const maxEl = document.getElementById('ctrl-max-leases');
+  const cpEl = document.getElementById('ctrl-checkpoint-n');
+  const rtEl = document.getElementById('ctrl-red-team');
+  if (maxEl && document.activeElement !== maxEl && ctrl.max_active_leases !== undefined) maxEl.value = ctrl.max_active_leases;
+  if (cpEl && document.activeElement !== cpEl && ctrl.checkpoint_every_n_leases !== undefined) cpEl.value = ctrl.checkpoint_every_n_leases;
+  if (rtEl && document.activeElement !== rtEl && ctrl.require_red_team !== undefined) rtEl.checked = !!ctrl.require_red_team;
+
   const ltsBtn = document.getElementById('btn-lts-pull');
   if (ltsBtn) ltsBtn.style.display = s.mode === 'lefttosolve' ? 'inline-flex' : 'none';
 
@@ -1813,8 +1963,9 @@ function renderState(s) {
   const sp = s.strategy_proposals || [];
   const tk = s.takeover_suggestions || [];
   const ra = s.role_affinity || { models: [], roles: [], matrix: {}, recommended_owner: {} };
-  // Closed sessions (no active lease) stay in the database as history but are not "connected".
-  const sessions = (s.agent_sessions || []).filter(a => a.status !== 'closed');
+  // Closed sessions (no active lease) stay in the database as history unless Show History is toggled.
+  const allSessions = s.agent_sessions || [];
+  const sessions = showRosterHistory ? allSessions : allSessions.filter(a => a.status !== 'closed' && a.status !== 'offline');
 
   const openTaskCount = (s.tasks || []).filter(t => t.status === 'open' || t.status === 'leased').length;
   document.getElementById('tb-claims').textContent = s.claims.length;
@@ -1924,6 +2075,22 @@ function renderState(s) {
         <div class="muted mono" style="font-size:10.5px">${esc(it.model_id)} ${it.target_scope ? '· ' + esc(it.target_scope) : ''}</div>
       </div>
     `).join('') || '<div class="muted">No active intent broadcasts. Subagents announce intents via <code>mathdesk intent "..."</code> so concurrent peers never duplicate work.</div>';
+  }
+
+  const tn = s.team_notes || [];
+  const tnPill = document.getElementById('team-notes-pill');
+  if (tnPill) tnPill.textContent = `${tn.length} recent`;
+  const tnEl = document.getElementById('team-notes-board');
+  if (tnEl) {
+    tnEl.innerHTML = tn.map(n => `
+      <div class="feed-item">
+        <div class="between" style="margin-bottom:4px">
+          <span class="mono" style="font-size:11px"><strong>${esc(n.model_id)}</strong> · <span class="badge st-${n.kind === 'handoff' ? 'gate1_pass' : (n.kind === 'problem' ? 'stale' : 'in_progress')}">${esc(n.kind)}</span> ${n.claim_id ? `· <code>${esc(n.claim_id)}</code>` : ''}</span>
+          <span class="muted mono" style="font-size:10px">#${n.id} · ${esc((n.created_at || '').slice(11,19))}Z</span>
+        </div>
+        <div style="font-size:12.5px;white-space:pre-wrap">${esc(n.content)}</div>
+      </div>
+    `).join('') || '<div class="muted">No internal agent notes recorded yet.</div>';
   }
 
   document.getElementById('council-chat').innerHTML = cm.map(m => `
@@ -2306,6 +2473,8 @@ es.onmessage = (ev) => { try { renderState(JSON.parse(ev.data)); } catch {} };
     if (e.key === 'Escape') {
       const wrap = document.getElementById('graph-svg-wrap');
       if (wrap && wrap.classList.contains('expanded')) toggleDagExpand();
+      const tl = document.getElementById('timeline-frame');
+      if (tl && tl.classList.contains('expanded')) toggleTimelineExpand();
     }
   });
 })();
@@ -2375,6 +2544,8 @@ def create_app(config: ProjectConfig | None = None) -> FastAPI:
             "tasks": db.list_tasks(),
             "active_leases": db.get_active_leases(),
             "active_intents": db.list_active_intents(),
+            "controls": db.get_controls(),
+            "team_notes": db.list_recent_notes(limit=40),
             "agent_sessions": db.list_agent_sessions(),
             "lts_leases": list_lts_leases(db),
             "hierarchy": list_hierarchical_summary(cfg, db),
@@ -2760,6 +2931,27 @@ def create_app(config: ProjectConfig | None = None) -> FastAPI:
             stalled_model=str(body["stalled_model"]),
             suggested_role=str(body.get("suggested_role", "explorer")),
         )
+
+    @app.get("/api/controls")
+    async def get_controls_endpoint() -> dict[str, Any]:
+        return db.get_controls()
+
+    @app.post("/api/controls")
+    async def update_controls_endpoint(body: dict[str, Any]) -> dict[str, Any]:
+        return db.update_controls(
+            max_active_leases=body.get("max_active_leases"),
+            checkpoint_every_n_leases=body.get("checkpoint_every_n_leases"),
+            swarm_paused=body.get("swarm_paused"),
+            require_red_team=body.get("require_red_team"),
+        )
+
+    @app.post("/api/controls/resume")
+    async def resume_checkpoint_endpoint() -> dict[str, Any]:
+        return db.resume_checkpoint()
+
+    @app.post("/api/agents/reap")
+    async def reap_stale_agents_endpoint() -> dict[str, Any]:
+        return db.reap_stale_sessions(idle_minutes=5)
 
     @app.post("/api/agents/{session_id}/role")
     async def set_agent_role_endpoint(session_id: str, body: dict[str, Any]) -> dict[str, Any]:

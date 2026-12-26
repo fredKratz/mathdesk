@@ -55,10 +55,19 @@ CREATE TABLE IF NOT EXISTS tasks (
     id TEXT PRIMARY KEY,
     claim_id TEXT,
     role TEXT NOT NULL,
+    subkind TEXT NOT NULL DEFAULT '',
     title TEXT NOT NULL,
     description TEXT NOT NULL DEFAULT '',
     priority INTEGER NOT NULL DEFAULT 50,
     status TEXT NOT NULL DEFAULT 'open',
+    current_tier INTEGER NOT NULL DEFAULT 1,
+    max_tier INTEGER NOT NULL DEFAULT 3,
+    handoff_digest TEXT NOT NULL DEFAULT '',
+    last_model_family TEXT NOT NULL DEFAULT '',
+    same_error_count INTEGER NOT NULL DEFAULT 0,
+    last_error_hash TEXT NOT NULL DEFAULT '',
+    turn_count INTEGER NOT NULL DEFAULT 0,
+    last_error_lines INTEGER NOT NULL DEFAULT -1,
     target_commit TEXT NOT NULL DEFAULT '',
     allowed_paths_json TEXT NOT NULL DEFAULT '[]',
     exclude_models_json TEXT NOT NULL DEFAULT '[]',
@@ -285,6 +294,45 @@ CREATE TABLE IF NOT EXISTS intents (
     created_at TEXT NOT NULL,
     expires_at TEXT NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS desk_controls (
+    id INTEGER PRIMARY KEY CHECK (id = 1),
+    max_active_leases INTEGER NOT NULL DEFAULT 6,
+    checkpoint_every_n_leases INTEGER NOT NULL DEFAULT 0,
+    last_checkpoint_lease_count INTEGER NOT NULL DEFAULT 0,
+    swarm_paused INTEGER NOT NULL DEFAULT 0,
+    require_red_team INTEGER NOT NULL DEFAULT 1,
+    updated_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS quota_ledger (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    provider TEXT NOT NULL,
+    model_id TEXT NOT NULL DEFAULT '',
+    run_id TEXT NOT NULL DEFAULT '',
+    task_id TEXT NOT NULL DEFAULT '',
+    role TEXT NOT NULL DEFAULT '',
+    tier INTEGER NOT NULL DEFAULT 1,
+    tokens_in INTEGER NOT NULL DEFAULT 0,
+    tokens_cached INTEGER NOT NULL DEFAULT 0,
+    tokens_out INTEGER NOT NULL DEFAULT 0,
+    created_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_quota_ledger_provider_time
+    ON quota_ledger (provider, created_at);
+
+CREATE TABLE IF NOT EXISTS followup_proposals (
+    id TEXT PRIMARY KEY,
+    proposer_session TEXT NOT NULL DEFAULT '',
+    proposer_model TEXT NOT NULL DEFAULT '',
+    role TEXT NOT NULL,
+    subkind TEXT NOT NULL DEFAULT '',
+    claim_id TEXT,
+    reason TEXT NOT NULL,
+    status TEXT NOT NULL DEFAULT 'pending',
+    created_at TEXT NOT NULL
+);
 """
 
 
@@ -340,6 +388,21 @@ class DeskDB:
             for col in ("proposer_session", "approved_by", "approved_at"):
                 if col not in cols:
                     conn.execute(f"ALTER TABLE strategy_proposals ADD COLUMN {col} TEXT NOT NULL DEFAULT ''")
+            task_cols = {r["name"] for r in conn.execute("PRAGMA table_info(tasks)").fetchall()}
+            task_migrations = [
+                ("subkind", "TEXT NOT NULL DEFAULT ''"),
+                ("current_tier", "INTEGER NOT NULL DEFAULT 1"),
+                ("max_tier", "INTEGER NOT NULL DEFAULT 3"),
+                ("handoff_digest", "TEXT NOT NULL DEFAULT ''"),
+                ("last_model_family", "TEXT NOT NULL DEFAULT ''"),
+                ("same_error_count", "INTEGER NOT NULL DEFAULT 0"),
+                ("last_error_hash", "TEXT NOT NULL DEFAULT ''"),
+                ("turn_count", "INTEGER NOT NULL DEFAULT 0"),
+                ("last_error_lines", "INTEGER NOT NULL DEFAULT -1"),
+            ]
+            for col, col_def in task_migrations:
+                if col not in task_cols:
+                    conn.execute(f"ALTER TABLE tasks ADD COLUMN {col} {col_def}")
         finally:
             conn.close()
 
@@ -475,8 +538,13 @@ class DeskDB:
         title: str,
         *,
         claim_id: str | None = None,
+        subkind: str = "",
         description: str = "",
         priority: int = 50,
+        current_tier: int = 1,
+        max_tier: int = 3,
+        handoff_digest: str = "",
+        last_model_family: str = "",
         target_commit: str = "",
         allowed_paths: list[str] | None = None,
         exclude_models: list[str] | None = None,
@@ -484,25 +552,32 @@ class DeskDB:
     ) -> dict[str, Any]:
         task_id = f"T-{uuid.uuid4().hex[:8]}"
         now = iso()
+        digest = handoff_digest[:2048]
         with self.transaction() as conn:
             if claim_id and not conn.execute("SELECT 1 FROM claims WHERE id = ?", (claim_id,)).fetchone():
                 raise ValueError(f"Unknown claim: {claim_id}. Create it first with `mathdesk claim add`.")
             conn.execute(
                 """
                 INSERT INTO tasks (
-                    id, claim_id, role, title, description, priority, status,
+                    id, claim_id, role, subkind, title, description, priority, status,
+                    current_tier, max_tier, handoff_digest, last_model_family,
                     target_commit, allowed_paths_json, exclude_models_json,
                     exclude_sessions_json, created_at, updated_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     task_id,
                     claim_id,
                     str(role),
+                    str(subkind or ""),
                     title,
                     description,
                     priority,
                     TaskStatus.OPEN,
+                    max(1, int(current_tier)),
+                    max(1, int(max_tier)),
+                    digest,
+                    normalize_model_family(last_model_family) if last_model_family else "",
                     target_commit,
                     json.dumps(allowed_paths or []),
                     json.dumps(exclude_models or []),
@@ -608,6 +683,142 @@ class DeskDB:
                         f"cross-model independence violated: '{model_family}' authored "
                         f"claim {task['claim_id']} and cannot perform Gate 2 review"
                     )
+        return None
+
+    def _get_controls_conn(self, conn: sqlite3.Connection) -> dict[str, Any]:
+        row = conn.execute("SELECT * FROM desk_controls WHERE id = 1").fetchone()
+        if not row:
+            now = iso()
+            conn.execute(
+                """
+                INSERT OR IGNORE INTO desk_controls (
+                    id, max_active_leases, checkpoint_every_n_leases,
+                    last_checkpoint_lease_count, swarm_paused, require_red_team, updated_at
+                ) VALUES (1, 6, 0, 0, 0, 1, ?)
+                """,
+                (now,),
+            )
+            row = conn.execute("SELECT * FROM desk_controls WHERE id = 1").fetchone()
+        d = dict(row)
+        total_leases = conn.execute("SELECT COUNT(*) FROM leases").fetchone()[0]
+        active_exec = conn.execute(
+            "SELECT COUNT(*) FROM leases WHERE status = 'active' AND role != 'strategist'"
+        ).fetchone()[0]
+        since_cp = max(0, total_leases - int(d["last_checkpoint_lease_count"]))
+        cp_limit = int(d["checkpoint_every_n_leases"])
+        d["swarm_paused"] = bool(d["swarm_paused"])
+        d["require_red_team"] = bool(d["require_red_team"])
+        d["total_leases"] = total_leases
+        d["active_exec_leases"] = active_exec
+        d["leases_since_checkpoint"] = since_cp
+        d["checkpoint_reached"] = cp_limit > 0 and since_cp >= cp_limit
+        return d
+
+    def get_controls(self) -> dict[str, Any]:
+        with self.transaction() as conn:
+            return self._get_controls_conn(conn)
+
+    def update_controls(
+        self,
+        *,
+        max_active_leases: int | None = None,
+        checkpoint_every_n_leases: int | None = None,
+        swarm_paused: bool | None = None,
+        require_red_team: bool | None = None,
+    ) -> dict[str, Any]:
+        now = iso()
+        with self.transaction() as conn:
+            cur = self._get_controls_conn(conn)
+            new_max = int(max_active_leases) if max_active_leases is not None else int(cur["max_active_leases"])
+            new_cp = (
+                int(checkpoint_every_n_leases)
+                if checkpoint_every_n_leases is not None
+                else int(cur["checkpoint_every_n_leases"])
+            )
+            new_paused = (1 if swarm_paused else 0) if swarm_paused is not None else (1 if cur["swarm_paused"] else 0)
+            new_rt = (1 if require_red_team else 0) if require_red_team is not None else (1 if cur["require_red_team"] else 0)
+            # When enabling checkpoint from 0 -> >0, anchor baseline at current total_leases so it doesn't immediately trip
+            new_last_cp = int(cur["last_checkpoint_lease_count"])
+            if checkpoint_every_n_leases is not None and int(cur["checkpoint_every_n_leases"]) == 0 and new_cp > 0:
+                new_last_cp = int(cur["total_leases"])
+            conn.execute(
+                """
+                UPDATE desk_controls
+                SET max_active_leases = ?, checkpoint_every_n_leases = ?,
+                    last_checkpoint_lease_count = ?, swarm_paused = ?,
+                    require_red_team = ?, updated_at = ?
+                WHERE id = 1
+                """,
+                (max(0, new_max), max(0, new_cp), new_last_cp, new_paused, new_rt, now),
+            )
+            return self._get_controls_conn(conn)
+
+    def resume_checkpoint(self) -> dict[str, Any]:
+        """Unpause the swarm and reset the checkpoint lease counter to the current total_leases."""
+        now = iso()
+        with self.transaction() as conn:
+            cur = self._get_controls_conn(conn)
+            conn.execute(
+                """
+                UPDATE desk_controls
+                SET swarm_paused = 0, last_checkpoint_lease_count = ?, updated_at = ?
+                WHERE id = 1
+                """,
+                (int(cur["total_leases"]), now),
+            )
+            return self._get_controls_conn(conn)
+
+    def _maybe_trigger_checkpoint_strategy(self, conn: sqlite3.Connection) -> dict[str, Any] | None:
+        """Every N leases, auto-queue a high-priority Strategist audit task without blocking workers."""
+        ctrl = self._get_controls_conn(conn)
+        if not ctrl["checkpoint_reached"]:
+            return None
+        now = iso()
+        # Advance checkpoint baseline so the next audit triggers cleanly N leases later
+        conn.execute(
+            "UPDATE desk_controls SET last_checkpoint_lease_count = ?, updated_at = ? WHERE id = 1",
+            (int(ctrl["total_leases"]), now),
+        )
+        # Deduplicate if an open/leased [CHECKPOINT] strategist review is already active
+        existing = conn.execute(
+            "SELECT * FROM tasks WHERE role = 'strategist' AND status IN ('open', 'leased') AND title LIKE '[CHECKPOINT] %' LIMIT 1"
+        ).fetchone()
+        if existing:
+            return self._decode_task(existing)
+        tid = f"T-{uuid.uuid4().hex[:8]}"
+        n_leases = int(ctrl["checkpoint_every_n_leases"])
+        title = f"[CHECKPOINT] Strategist & Red-Team Audit after {n_leases} leases (total: {ctrl['total_leases']})"
+        desc = (
+            "Periodic budget checkpoint triggered automatically. Audit all recent progress, Failure Wiki entries, "
+            "and Claim DAG status. Post a concise Progress vs. Drift assessment to the Research Council, "
+            "red-team any incremental tangents, and propose a focused course correction if needed."
+        )
+        conn.execute(
+            """
+            INSERT INTO tasks (
+                id, claim_id, role, title, description, priority, status,
+                target_commit, allowed_paths_json, exclude_models_json, exclude_sessions_json,
+                created_at, updated_at
+            ) VALUES (?, NULL, 'strategist', ?, ?, 98, 'open', '', '[]', '[]', '[]', ?, ?)
+            """,
+            (tid, title, desc, now, now),
+        )
+        row = conn.execute("SELECT * FROM tasks WHERE id = ?", (tid,)).fetchone()
+        return self._decode_task(row)
+
+    def _check_budget_controls(self, conn: sqlite3.Connection, task: dict[str, Any]) -> str | None:
+        """Enforce live GUI Swarm Controls (manual pause switch & max concurrent execution leases)."""
+        if task["role"] == Role.STRATEGIST:
+            return None
+        ctrl = self._get_controls_conn(conn)
+        if ctrl["swarm_paused"]:
+            return "swarm paused by human control switch; resume in dashboard to claim execution tasks"
+        max_l = int(ctrl["max_active_leases"])
+        if max_l > 0 and int(ctrl["active_exec_leases"]) >= max_l:
+            return (
+                f"concurrency cap reached ({ctrl['active_exec_leases']}/{max_l} active execution leases); "
+                "wait for a worker to finish or raise max_active_leases in dashboard"
+            )
         return None
 
     def _check_swarm_rules(
@@ -720,6 +931,10 @@ class DeskDB:
             last_reason: str | None = None
 
             for cand in candidates:
+                budget_err = self._check_budget_controls(conn, cand)
+                if budget_err:
+                    last_reason = budget_err
+                    continue
                 ind_err = self._check_independence(
                     conn, cand, family, session_id, allow_subagent_fallback=is_subagent
                 )
@@ -828,6 +1043,7 @@ class DeskDB:
                     iso(now),
                 ),
             )
+            self._maybe_trigger_checkpoint_strategy(conn)
             return {
                 "lease": self._decode_lease(lease_row),
                 "task": chosen,
@@ -884,11 +1100,51 @@ class DeskDB:
                 conn.execute("SELECT * FROM agent_sessions WHERE session_id = ?", (session_id,)).fetchone()
             )
 
+    def reap_stale_sessions(self, idle_minutes: int = 15) -> dict[str, int]:
+        """Expire overdue leases and mark idle/abandoned sessions without active leases as 'closed'."""
+        expired_leases = self.expire_stale_leases()
+        cutoff = iso(utcnow() - timedelta(minutes=idle_minutes))
+        now = iso()
+        closed_sessions = 0
+        with self.transaction() as conn:
+            rows = conn.execute(
+                """
+                SELECT s.session_id FROM agent_sessions s
+                WHERE s.status != 'closed'
+                  AND s.last_seen_at < ?
+                  AND NOT EXISTS (
+                      SELECT 1 FROM leases l
+                      WHERE l.session_id = s.session_id AND l.status = 'active'
+                  )
+                """,
+                (cutoff,),
+            ).fetchall()
+            for r in rows:
+                conn.execute(
+                    "UPDATE agent_sessions SET status = 'closed', last_seen_at = ? WHERE session_id = ?",
+                    (now, r["session_id"]),
+                )
+                closed_sessions += 1
+        return {"expired_leases": expired_leases, "closed_sessions": closed_sessions}
+
     def list_agent_sessions(self) -> list[dict[str, Any]]:
+        self.reap_stale_sessions()
         conn = self._connect()
         try:
             rows = conn.execute(
                 "SELECT * FROM agent_sessions ORDER BY last_seen_at DESC"
+            ).fetchall()
+            return [dict(r) for r in rows]
+        finally:
+            conn.close()
+
+    def list_recent_notes(self, limit: int = 40) -> list[dict[str, Any]]:
+        """Return recent internal agent-to-agent notes (findings, handoffs, peer spawns, blockers)."""
+        conn = self._connect()
+        try:
+            rows = conn.execute(
+                "SELECT * FROM notes ORDER BY id DESC LIMIT ?",
+                (limit,),
             ).fetchall()
             return [dict(r) for r in rows]
         finally:
@@ -1684,5 +1940,298 @@ class DeskDB:
                 "model_reviews": model_reviews,
                 "recent_eval_runs": eval_runs,
             }
+        finally:
+            conn.close()
+
+    # --- Quota Ledger, Escalation, Progress Tracking & Follow-up Proposals (RFC v0.4) ---
+
+    def set_claim_lean(
+        self,
+        claim_id: str,
+        *,
+        lean_file: str,
+        lean_decls: list[str] | None = None,
+        decl_hash: str = "",
+    ) -> dict[str, Any]:
+        """Record a claim's Lean file and target declarations inside a BEGIN IMMEDIATE transaction."""
+        now = iso()
+        with self.transaction() as conn:
+            row = conn.execute("SELECT * FROM claims WHERE id = ?", (claim_id,)).fetchone()
+            if not row:
+                raise KeyError(f"Unknown claim: {claim_id}")
+            decls_json = json.dumps(lean_decls if lean_decls is not None else json.loads(row["lean_decls_json"]))
+            new_hash = decl_hash or row["decl_hash"]
+            conn.execute(
+                "UPDATE claims SET lean_file = ?, lean_decls_json = ?, decl_hash = ?, updated_at = ? WHERE id = ?",
+                (lean_file, decls_json, new_hash, now, claim_id),
+            )
+            return self._decode_claim(conn.execute("SELECT * FROM claims WHERE id = ?", (claim_id,)).fetchone())
+
+    def record_quota_usage(
+        self,
+        provider: str,
+        *,
+        model_id: str = "",
+        tokens_in: int = 0,
+        tokens_cached: int = 0,
+        tokens_out: int = 0,
+        run_id: str = "",
+        task_id: str = "",
+        role: str = "",
+        tier: int = 1,
+        created_at: str | None = None,
+    ) -> dict[str, Any]:
+        """Record provider token usage in quota_ledger inside BEGIN IMMEDIATE."""
+        prov = normalize_model_family(provider)
+        ts = created_at or iso()
+        with self.transaction() as conn:
+            cur = conn.execute(
+                """
+                INSERT INTO quota_ledger (
+                    provider, model_id, run_id, task_id, role, tier,
+                    tokens_in, tokens_cached, tokens_out, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    prov,
+                    model_id,
+                    run_id,
+                    task_id,
+                    role,
+                    max(1, int(tier)),
+                    max(0, int(tokens_in)),
+                    max(0, int(tokens_cached)),
+                    max(0, int(tokens_out)),
+                    ts,
+                ),
+            )
+            return dict(conn.execute("SELECT * FROM quota_ledger WHERE id = ?", (cur.lastrowid,)).fetchone())
+
+    def get_quota_headroom(
+        self,
+        provider: str,
+        *,
+        limit_5h: int = 2_000_000,
+        limit_7d: int = 20_000_000,
+        soft_cap_pct: float = 0.80,
+        now_dt: datetime | None = None,
+    ) -> dict[str, Any]:
+        """Compute rolling 5h and 7d effective token burn & remaining headroom for a provider."""
+        prov = normalize_model_family(provider)
+        now = now_dt or utcnow()
+        cut_5h = iso(now - timedelta(hours=5))
+        cut_7d = iso(now - timedelta(days=7))
+        conn = self._connect()
+        try:
+            r5 = conn.execute(
+                """
+                SELECT COALESCE(SUM(tokens_in + tokens_out), 0) AS total,
+                       COALESCE(SUM(tokens_cached), 0) AS cached
+                FROM quota_ledger WHERE provider = ? AND created_at >= ?
+                """,
+                (prov, cut_5h),
+            ).fetchone()
+            r7 = conn.execute(
+                """
+                SELECT COALESCE(SUM(tokens_in + tokens_out), 0) AS total,
+                       COALESCE(SUM(tokens_cached), 0) AS cached
+                FROM quota_ledger WHERE provider = ? AND created_at >= ?
+                """,
+                (prov, cut_7d),
+            ).fetchone()
+        finally:
+            conn.close()
+
+        # Cached input tokens count at 0.1x effective quota weight
+        used_5h = max(0.0, float(r5["total"]) - 0.9 * float(r5["cached"]))
+        used_7d = max(0.0, float(r7["total"]) - 0.9 * float(r7["cached"]))
+        pct_5h = (used_5h / limit_5h) if limit_5h > 0 else 0.0
+        pct_7d = (used_7d / limit_7d) if limit_7d > 0 else 0.0
+        burn_pct = max(pct_5h, pct_7d)
+        headroom_pct = max(0.0, round(1.0 - burn_pct, 4))
+        return {
+            "provider": prov,
+            "used_5h": int(used_5h),
+            "limit_5h": int(limit_5h),
+            "pct_5h": round(pct_5h, 4),
+            "used_7d": int(used_7d),
+            "limit_7d": int(limit_7d),
+            "pct_7d": round(pct_7d, 4),
+            "headroom_pct": headroom_pct,
+            "soft_capped": burn_pct >= soft_cap_pct,
+            "hard_capped": burn_pct >= 1.0,
+        }
+
+    def record_task_check_progress(
+        self,
+        task_id: str,
+        *,
+        error_hash: str,
+        error_lines: int,
+        turn_delta: int = 1,
+    ) -> dict[str, Any]:
+        """Track turn count, same-error streak, and error-line delta for progress-based stopping."""
+        now = iso()
+        with self.transaction() as conn:
+            row = conn.execute("SELECT * FROM tasks WHERE id = ?", (task_id,)).fetchone()
+            if not row:
+                raise KeyError(f"Unknown task: {task_id}")
+            prev_hash = row["last_error_hash"] or ""
+            prev_count = int(row["same_error_count"] or 0)
+            prev_lines = int(row["last_error_lines"] if row["last_error_lines"] is not None else -1)
+            new_turns = int(row["turn_count"] or 0) + max(0, int(turn_delta))
+
+            if not error_hash or error_lines == 0:
+                new_same = 0
+                progress_made = True
+            else:
+                new_same = (prev_count + 1) if (error_hash == prev_hash) else 1
+                progress_made = prev_lines < 0 or error_lines < prev_lines
+
+            conn.execute(
+                """
+                UPDATE tasks
+                SET same_error_count = ?, last_error_hash = ?, turn_count = ?,
+                    last_error_lines = ?, updated_at = ?
+                WHERE id = ?
+                """,
+                (new_same, error_hash, new_turns, int(error_lines), now, task_id),
+            )
+            return {
+                "task_id": task_id,
+                "turn_count": new_turns,
+                "same_error_count": new_same,
+                "last_error_hash": error_hash,
+                "error_lines": int(error_lines),
+                "progress_made": progress_made,
+            }
+
+    def escalate_task(
+        self,
+        task_id: str,
+        *,
+        handoff_digest: str,
+        reason: str = "",
+        lease_id: str | None = None,
+        failed_model_family: str = "",
+    ) -> dict[str, Any]:
+        """Escalate a task to the next tier or terminate at blocked_needs_strategy (guaranteed finite)."""
+        now = iso()
+        digest = (handoff_digest or "").encode("utf-8")[:2048].decode("utf-8", errors="ignore")
+        with self.transaction() as conn:
+            row = conn.execute("SELECT * FROM tasks WHERE id = ?", (task_id,)).fetchone()
+            if not row:
+                raise KeyError(f"Unknown task: {task_id}")
+            task = self._decode_task(row)
+            if lease_id:
+                lrow = conn.execute("SELECT session_id FROM leases WHERE id = ?", (lease_id,)).fetchone()
+                conn.execute("UPDATE leases SET status = 'escalated' WHERE id = ?", (lease_id,))
+                if lrow:
+                    self._close_session_if_idle(conn, lrow["session_id"], now)
+
+            cur_tier = int(task.get("current_tier", 1))
+            max_tier = int(task.get("max_tier", 3))
+            next_tier = cur_tier + 1
+            fam = normalize_model_family(failed_model_family) if failed_model_family else task.get("last_model_family", "")
+
+            if next_tier <= max_tier:
+                conn.execute(
+                    """
+                    UPDATE tasks
+                    SET status = 'open', current_tier = ?, handoff_digest = ?,
+                        last_model_family = ?, same_error_count = 0, last_error_hash = '',
+                        turn_count = 0, updated_at = ?
+                    WHERE id = ?
+                    """,
+                    (next_tier, digest, fam, now, task_id),
+                )
+                updated = self._decode_task(conn.execute("SELECT * FROM tasks WHERE id = ?", (task_id,)).fetchone())
+                return {"escalated": True, "blocked": False, "task": updated, "strategist_task": None, "reason": reason}
+
+            # Exhausted all tiers -> deterministic terminal state blocked_needs_strategy + 1-shot strategist unblock
+            conn.execute(
+                """
+                UPDATE tasks
+                SET status = ?, handoff_digest = ?, last_model_family = ?,
+                    same_error_count = 0, updated_at = ?
+                WHERE id = ?
+                """,
+                (TaskStatus.BLOCKED_NEEDS_STRATEGY, digest, fam, now, task_id),
+            )
+            updated = self._decode_task(conn.execute("SELECT * FROM tasks WHERE id = ?", (task_id,)).fetchone())
+
+            # Deduplicate strategist unblock task for this blocked task
+            existing_strat = conn.execute(
+                "SELECT * FROM tasks WHERE role = 'strategist' AND status IN ('open', 'leased') AND title LIKE ? LIMIT 1",
+                (f"%Unblock {task_id}%",),
+            ).fetchone()
+            if existing_strat:
+                strat_task = self._decode_task(existing_strat)
+            else:
+                sid = f"T-{uuid.uuid4().hex[:8]}"
+                conn.execute(
+                    """
+                    INSERT INTO tasks (
+                        id, claim_id, role, subkind, title, description, priority, status,
+                        current_tier, max_tier, handoff_digest, last_model_family,
+                        target_commit, allowed_paths_json, exclude_models_json,
+                        exclude_sessions_json, created_at, updated_at
+                    ) VALUES (?, ?, 'strategist', 'unblock', ?, ?, 95, 'open', 1, 3, ?, '', '', '[]', '[]', '[]', ?, ?)
+                    """,
+                    (
+                        sid,
+                        task["claim_id"],
+                        f"Unblock {task_id}: {task['title'][:80]}",
+                        f"Task {task_id} exhausted all {max_tier} tiers ({reason}). Inspect handoff_digest and decompose or pivot.",
+                        digest,
+                        now,
+                        now,
+                    ),
+                )
+                strat_task = self._decode_task(conn.execute("SELECT * FROM tasks WHERE id = ?", (sid,)).fetchone())
+            return {
+                "escalated": False,
+                "blocked": True,
+                "task": updated,
+                "strategist_task": strat_task,
+                "reason": reason,
+            }
+
+    def propose_followup(
+        self,
+        *,
+        role: str,
+        reason: str,
+        claim_id: str | None = None,
+        subkind: str = "",
+        proposer_session: str = "",
+        proposer_model: str = "",
+    ) -> dict[str, Any]:
+        """Queue a lightweight follow-up work proposal for the next stateless strategist pass."""
+        if not reason.strip():
+            raise ValueError("Proposal reason cannot be empty.")
+        pid = f"FP-{uuid.uuid4().hex[:8]}"
+        now = iso()
+        with self.transaction() as conn:
+            conn.execute(
+                """
+                INSERT INTO followup_proposals (
+                    id, proposer_session, proposer_model, role, subkind, claim_id, reason, status, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, 'pending', ?)
+                """,
+                (pid, proposer_session, proposer_model, str(role), str(subkind or ""), claim_id, reason.strip(), now),
+            )
+            return dict(conn.execute("SELECT * FROM followup_proposals WHERE id = ?", (pid,)).fetchone())
+
+    def list_followup_proposals(self, status: str | None = "pending") -> list[dict[str, Any]]:
+        conn = self._connect()
+        try:
+            if status:
+                rows = conn.execute(
+                    "SELECT * FROM followup_proposals WHERE status = ? ORDER BY created_at ASC", (status,)
+                ).fetchall()
+            else:
+                rows = conn.execute("SELECT * FROM followup_proposals ORDER BY created_at ASC").fetchall()
+            return [dict(r) for r in rows]
         finally:
             conn.close()

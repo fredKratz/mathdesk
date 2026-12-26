@@ -1008,6 +1008,51 @@ def test_agensh_intent_broadcast_and_peer_subtask_spawning(tmp_path: Path):
         )
 
 
+def test_swarm_budget_controls_and_checkpoint(tmp_path: Path):
+    cfg, db = _setup_project(tmp_path)
+    t1 = db.create_task(role=Role.AUTHOR, title="Task 1")
+    t2 = db.create_task(role=Role.AUTHOR, title="Task 2")
+    t3 = db.create_task(role=Role.AUTHOR, title="Task 3")
+    t_strat = db.create_task(role=Role.STRATEGIST, title="Strategist review")
+
+    # 1. Concurrency cap: max_active_leases = 1 blocks 2nd concurrent worker
+    db.update_controls(max_active_leases=1, checkpoint_every_n_leases=2)
+    l1 = db.claim_next_task(
+        model_id="claude-opus-5-5", agent_harness="claude-code", session_id="w1", task_id=t1["id"]
+    )
+    assert l1 is not None
+    with pytest.raises(AtomicityError, match="concurrency cap"):
+        db.claim_next_task(
+            model_id="gemini-neon", agent_harness="gemini-cli", session_id="w2", task_id=t2["id"]
+        )
+
+    # 2. Strategist can STILL check in even when concurrency cap is hit
+    ls = db.claim_next_task(
+        model_id="gpt-6.3-astra", agent_harness="codex", session_id="strat-1", task_id=t_strat["id"]
+    )
+    assert ls is not None
+
+    # 3. Raise concurrency cap -> checkpoint_every_n_leases=2 auto-queued a [CHECKPOINT] Strategist Audit
+    #    WITHOUT pausing workers!
+    open_cp = [t for t in db.list_tasks(status="open") if "[CHECKPOINT]" in t["title"]]
+    assert len(open_cp) == 1 and open_cp[0]["role"] == Role.STRATEGIST
+
+    db.update_controls(max_active_leases=5)
+    l2 = db.claim_next_task(
+        model_id="gemini-neon", agent_harness="gemini-cli", session_id="w2", task_id=t2["id"]
+    )
+    assert l2 is not None
+
+    # 4. Human clicks Pause Swarm via dashboard API -> blocks w3
+    client = TestClient(create_app(cfg))
+    client.post("/api/controls", json={"swarm_paused": True})
+    with pytest.raises(AtomicityError, match="swarm paused"):
+        db.claim_next_task(
+            model_id="claude-opus-5-5", agent_harness="claude-code", session_id="w3", task_id=t3["id"]
+        )
+
+
+
 
 
 

@@ -58,3 +58,40 @@ def list_recent_traces(traces_dir: Path, limit: int = 20) -> list[dict[str, Any]
             }
         )
     return result
+
+
+def append_router_decision(
+    traces_dir: Path,
+    run_id: str,
+    *,
+    task_id: str,
+    role: str,
+    subkind: str = "",
+    tier: int = 1,
+    assigned_model: str,
+    quota_headroom_pct: float,
+    stop_reason: str = "leased",
+    tokens_in: int = 0,
+    tokens_cached: int = 0,
+    tokens_out: int = 0,
+    cache_sticky: bool = False,
+) -> Path:
+    """Write a compact shadow-telemetry router_decision record to .mathdesk/traces/<run_id>.jsonl."""
+    return append_trace_event(
+        traces_dir,
+        run_id or "router",
+        "router_decision",
+        {
+            "task_id": task_id,
+            "role": role,
+            "subkind": subkind,
+            "tier": int(tier),
+            "assigned_model": assigned_model,
+            "quota_headroom_pct": round(float(quota_headroom_pct), 4),
+            "stop_reason": stop_reason,
+            "tokens_in": int(tokens_in),
+            "tokens_cached": int(tokens_cached),
+            "tokens_out": int(tokens_out),
+            "cache_sticky": bool(cache_sticky),
+        },
+    )

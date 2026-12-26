@@ -16,6 +16,7 @@ from mathdesk.db import AtomicityError, DeskDB
 from mathdesk.gate import gated_author_submit, gated_review_verdict
 from mathdesk.hooks.guard import check_obsidian_updated
 from mathdesk.hooks.tracer import append_trace_event
+from mathdesk.hub import find_registered_project_config, list_registered_projects, load_last_project_slug
 from mathdesk.learning.auditor import audit_summary
 from mathdesk.learning.evals import run_eval_suite
 from mathdesk.learning.harness2 import (
@@ -27,7 +28,9 @@ from mathdesk.learning.harness2 import (
     reflect_to_persistent_harness,
 )
 from mathdesk.learning.hierarchy import distill_learnings, get_hierarchical_skill_stack
+from mathdesk.learning.router import build_handoff_digest, route_next_task, should_trigger_strategist
 from mathdesk.learning.skillopt import ensure_best_skill
+from mathdesk.lean import run_lean_check
 from mathdesk.learning.strategist import (
     create_strategy_proposal,
     list_council_messages,
@@ -62,7 +65,17 @@ def _report_refusals(fn: Callable[..., Any]) -> Callable[..., Any]:
 
 
 def build_mcp_server(repo_root: Path | None = None) -> MCPServer:
-    cfg = load_config(repo_root)
+    try:
+        cfg = load_config(repo_root)
+    except FileNotFoundError:
+        last = load_last_project_slug()
+        cfg = find_registered_project_config(last) if last else None
+        if cfg is None:
+            regs = list_registered_projects()
+            if regs:
+                cfg = load_config(Path(regs[0]["repo_root"]))
+        if cfg is None:
+            raise
     db = DeskDB(cfg.db_path, strict_cross_model=cfg.strict_cross_model_review)
     mcp = MCPServer(
         f"mathdesk-{cfg.project_slug}",
@@ -107,19 +120,35 @@ def build_mcp_server(repo_root: Path | None = None) -> MCPServer:
         task_id: str | None = None,
         is_subagent: bool = False,
     ) -> dict[str, Any]:
-        """Pull the next eligible task with provenance-enforced independence (supports fresh subagent Gate 2 review in research mode)."""
+        """Pull the next eligible task via deterministic router (quota pacing, priority order, provenance-enforced independence)."""
         allow_sub = bool(is_subagent and cfg.allow_subagent_review)
-        res = db.claim_next_task(
-            model_id=model_id,
-            agent_harness=agent_harness,
-            session_id=session_id,
-            preferred_role=preferred_role,
-            claim_id=claim_id,
-            task_id=task_id,
-            is_subagent=allow_sub,
-        )
-        if res is None:
-            return {"assigned": False, "message": "No eligible open tasks for this model/session."}
+        if cfg.routing_enabled:
+            res = route_next_task(
+                cfg,
+                db,
+                model_id=model_id,
+                agent_harness=agent_harness,
+                session_id=session_id,
+                preferred_role=preferred_role,
+                claim_id=claim_id,
+                task_id=task_id,
+                is_subagent=allow_sub,
+            )
+            if not res.get("assigned"):
+                return res
+        else:
+            raw = db.claim_next_task(
+                model_id=model_id,
+                agent_harness=agent_harness,
+                session_id=session_id,
+                preferred_role=preferred_role,
+                claim_id=claim_id,
+                task_id=task_id,
+                is_subagent=allow_sub,
+            )
+            if raw is None:
+                return {"assigned": False, "message": "No eligible open tasks for this model/session."}
+            res = {"assigned": True, **raw}
         append_trace_event(
             cfg.traces_dir,
             res["lease"]["run_id"],
@@ -132,9 +161,13 @@ def build_mcp_server(repo_root: Path | None = None) -> MCPServer:
         directive = build_swarm_directive(
             cfg, db, model_id=model_id, agent_harness=agent_harness, session_id=session_id
         )
+        # Strict static prompt prefix ordering for prompt-cache preservation:
+        # [Repo Rules] -> [Statement.lean] -> [Dynamic Ticket & Ontology Slice]
         return {
             "assigned": True,
             "mode": cfg.mode,
+            "prompt_prefix_order": ["repo_rules", "statement_lean", "dynamic_ticket_and_ontology"],
+            "pinned_statement_file": cfg.pinned_statement_file,
             "skill_version": skill_stack["global_version"],
             "best_skill": skill_stack["global_skill"],
             "domain_tag": skill_stack["domain_tag"],
@@ -524,5 +557,108 @@ def build_mcp_server(repo_root: Path | None = None) -> MCPServer:
     def h2_reflect(claim_id: str | None = None) -> dict[str, Any]:
         """Harness² Harnessing-Level Recursion (REFLECT): promote composed task edits into Persistent Harness² & run ASSERT evals."""
         return reflect_to_persistent_harness(cfg, db, claim_id=claim_id)
+
+    @mcp.tool()
+    @_report_refusals
+    def set_claim_lean(claim_id: str, lean_file: str, lean_decls: list[str]) -> dict[str, Any]:
+        """Record a claim's Lean file and target theorem declarations for Gate 1 submission."""
+        rec = db.set_claim_lean(claim_id, lean_file=lean_file, lean_decls=lean_decls)
+        sync_claim_note_from_db(cfg, db, claim_id)
+        sync_all_views(cfg, db)
+        return rec
+
+    @mcp.tool()
+    @_report_refusals
+    def propose_followup(
+        role: str,
+        reason: str,
+        claim_id: str | None = None,
+        subkind: str = "",
+        session_id: str = "",
+        model_id: str = "",
+    ) -> dict[str, Any]:
+        """Queue a follow-up work proposal for the next stateless strategist pass (replaces nested CLI spawning)."""
+        rec = db.propose_followup(
+            role=role,
+            reason=reason,
+            claim_id=claim_id,
+            subkind=subkind,
+            proposer_session=session_id,
+            proposer_model=model_id,
+        )
+        trig, trig_reason = should_trigger_strategist(db)
+        return {**rec, "strategist_trigger": trig, "strategist_trigger_reason": trig_reason}
+
+    @mcp.tool()
+    @_report_refusals
+    def escalate_task(
+        lease_id: str,
+        git_diff_summary: str,
+        errors: list[str],
+        tried_strategies: list[str],
+        reason: str = "cap_reached",
+    ) -> dict[str, Any]:
+        """Escalate a leased task to the next tier with a structured <=2 KB handoff_digest (or block for strategist)."""
+        lease = db.get_lease(lease_id)
+        if not lease:
+            raise KeyError(f"Unknown lease: {lease_id}")
+        digest = build_handoff_digest(
+            git_diff_summary=git_diff_summary,
+            errors=errors,
+            tried_strategies=tried_strategies,
+        )
+        res = db.escalate_task(
+            lease["task_id"],
+            handoff_digest=digest,
+            reason=reason,
+            lease_id=lease_id,
+            failed_model_family=lease["model_family"],
+        )
+        sync_all_views(cfg, db)
+        return res
+
+    @mcp.tool()
+    @_report_refusals
+    def record_quota(
+        provider: str,
+        model_id: str = "",
+        tokens_in: int = 0,
+        tokens_cached: int = 0,
+        tokens_out: int = 0,
+        run_id: str = "",
+        task_id: str = "",
+        role: str = "",
+        tier: int = 1,
+    ) -> dict[str, Any]:
+        """Record token burn into quota_ledger and return updated rolling 5h/7d headroom."""
+        entry = db.record_quota_usage(
+            provider,
+            model_id=model_id,
+            tokens_in=tokens_in,
+            tokens_cached=tokens_cached,
+            tokens_out=tokens_out,
+            run_id=run_id,
+            task_id=task_id,
+            role=role,
+            tier=tier,
+        )
+        lim5 = int(cfg.quota_5h_tokens.get(entry["provider"], 2_000_000))
+        lim7 = int(cfg.quota_7d_tokens.get(entry["provider"], 20_000_000))
+        headroom = db.get_quota_headroom(entry["provider"], limit_5h=lim5, limit_7d=lim7, soft_cap_pct=cfg.quota_soft_cap_pct)
+        return {"entry": entry, "headroom": headroom}
+
+    @mcp.tool()
+    @_report_refusals
+    def run_check(lean_file: str, task_id: str | None = None, max_error_blocks: int = 3) -> dict[str, Any]:
+        """Run token-hygienic Lean check (first 3 error blocks + goal state) and update progress/same_error_cap."""
+        res = run_lean_check(cfg.repo_path, lean_file, max_error_blocks=max_error_blocks)
+        if task_id:
+            prog = db.record_task_check_progress(
+                task_id,
+                error_hash=res["error_hash"],
+                error_lines=res["error_count"] + res["sorry_count"],
+            )
+            res["progress"] = prog
+        return res
 
     return mcp

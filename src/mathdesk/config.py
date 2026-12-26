@@ -38,6 +38,19 @@ class ProjectConfig(BaseModel):
     strict_cross_model_review: bool = False
     allow_subagent_review: bool = True
     enforce_subagent_swarm: bool = True
+    # Deterministic routing & rolling-window quota pacing (RFC v0.4)
+    routing_enabled: bool = True
+    stateless_strategist: bool = False
+    routing_policy_name: str = "cascade_v1"
+    quota_soft_cap_pct: float = 0.80
+    quota_5h_tokens: dict[str, int] = Field(
+        default_factory=lambda: {"gemini": 2_000_000, "claude": 2_000_000, "gpt": 1_000_000}
+    )
+    quota_7d_tokens: dict[str, int] = Field(
+        default_factory=lambda: {"gemini": 20_000_000, "claude": 20_000_000, "gpt": 10_000_000}
+    )
+    same_error_cap: int = 2
+    sticky_cache_affinity: bool = True
     lease_ttl_minutes: int = 30
     dashboard_port: int = 8787
     harness_version: str = "v0.1.0"
@@ -104,6 +117,12 @@ class ProjectConfig(BaseModel):
             f"strict_cross_model_review = {'true' if self.strict_cross_model_review else 'false'}\n"
             f"allow_subagent_review = {'true' if self.allow_subagent_review else 'false'}\n"
             f"enforce_subagent_swarm = {'true' if self.enforce_subagent_swarm else 'false'}\n"
+            f"routing_enabled = {'true' if self.routing_enabled else 'false'}\n"
+            f"stateless_strategist = {'true' if self.stateless_strategist else 'false'}\n"
+            f'routing_policy_name = "{self.routing_policy_name}"\n'
+            f"quota_soft_cap_pct = {self.quota_soft_cap_pct}\n"
+            f"same_error_cap = {self.same_error_cap}\n"
+            f"sticky_cache_affinity = {'true' if self.sticky_cache_affinity else 'false'}\n"
             f"lease_ttl_minutes = {self.lease_ttl_minutes}\n"
             f"dashboard_port = {self.dashboard_port}\n"
             f'harness_version = "{self.harness_version}"\n'

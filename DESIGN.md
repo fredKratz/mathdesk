@@ -1,6 +1,6 @@
 # MathDesk — A Local-First Desk for AI-Driven Math Research
 
-> **Status:** Design Blueprint (v0.4, the ontology in §6 replaces the learnable harness). Some of it is not built; the [README](README.md) covers what is.  
+> **Status:** Design Blueprint (v0.5 — adds Deterministic Policy Routing, Rolling-Window Quota Pacing, Token-Hygienic `run-check`, and Live Swarm Controls; the ontology in §6 replaces the learnable harness). Some of it is not built; the [README](README.md) covers what is.  
 > **Stack:** Python (`uv`, `typer`, `mcp` (2.x MCPServer), `fastapi`, `pydantic`, `sqlite3`, `pytest`)  
 > **Mode:** Agent-pull (Claude, GPT/Codex, Gemini via MCP + CLI + `join.txt`)  
 > **Scope:** Lives inside each research project (Obsidian project folder + linked Git/Lean repo + local live dashboard)
@@ -150,8 +150,8 @@ Hooks turn soft prompt instructions into **hard deterministic guardrails** and *
 ### Layer 1: Agent CLI Hooks (`.claude/settings.json`, `.gemini/settings.json`, Codex wrapper)
 | Hook Event | Action |
 |---|---|
-| `PreToolUse` (file edit / write / shell) | **Guardrail & Atomicity:** Block edits outside the active lease's declared claim/file scope; block edits to `ci/statement.txt` or `ci/` on `proof/*` branches; block edits to `*.lean` on `policy/*` branches; block any write that sets `human_signoff: true` or ticks `Only you tick these`; block `gh pr merge` / `git merge main` / force-push; block reviewers from modifying repo files. |
-| `PostToolUse` (shell / edit / MCP) | **Telemetry (AgentRx):** Append compact structured event `(ts, run_id, tool, target, exit_code)` to `.mathdesk/traces/<run_id>.jsonl`. |
+| `PreToolUse` (file edit / write / shell) | **Guardrail & Atomicity:** Block edits outside the active lease's declared claim/file scope; block edits to `ci/statement.txt` or `ci/` on `proof/*` branches; block edits to `*.lean` on `policy/*` branches; block any write that sets `human_signoff: true` or ticks `Only you tick these`; block `gh pr merge` / `git merge main` / force-push; block reviewers from modifying repo files; block nested agent CLI spawning (`claude`/`gemini`/`codex`) in favor of `mathdesk propose`; enforce read/ticket-only isolation on strategist leases. |
+| `PostToolUse` (shell / edit / MCP) | **Telemetry (AgentRx & Router):** Append compact structured events `(ts, run_id, tool, target, exit_code)` and `router_decision` shadow telemetry `(task_id, role, subkind, tier, assigned_model, quota_headroom_pct, stop_reason, cache_sticky)` to `.mathdesk/traces/<run_id>.jsonl`. |
 | `Stop` / Session End | **Continuity:** Verify the active lease was either submitted (`submit_outcome`) or explicitly released with a handoff/failure record; warn or block silent abandonment. |
 
 ### Layer 2: Git Hooks (`.git/hooks/`)
@@ -226,15 +226,27 @@ A later scan reads only the compiled files that changed and the claims that impo
 Every model uses the exact same **agent-pull** loop (via MCP tools or `mathdesk` CLI commands):
 
 1. `mathdesk bootstrap --model <model> --harness <harness> [--role <role>] [--claim <id>]`
-   - Returns: assigned `run_id`, `lease_id`, role contract, Failure Wiki entries for the target claim, its part of the ontology, worktree path, and writeback schema.
+   - Routed by the **deterministic policy router** (§7.1) over `(role, subkind, tier)` with rolling 5h/7d quota pacing and sticky cache affinity.
+   - Returns: assigned `run_id`, `lease_id`, role contract, `caps` (`turn_cap`, `ci_fail_cap`, `same_error_cap`), `handoff_digest` (on Tier 2/3 escalations), Failure Wiki entries for the target claim, its part of the ontology, worktree path, and writeback schema.
+   - Enforces a strict static prompt prefix order (`repo_rules` → `statement_lean` → `dynamic_ticket_and_ontology`) to maximize prompt-cache hit rates.
    - `mathdesk intent "..."` announces the plan and returns dead ends like it.
 2. Work in the assigned worktree (guarded and traced by hooks).
+   - `mathdesk run-check <lean_file> [--task-id <id>]` — token-hygienic Lean check that truncates compiler output to the first 3 error blocks + goal state, hashes normalized diagnostics (`error_hash`), and tracks progress / `same_error_cap` early stopping.
    - `mathdesk heartbeat <lease_id>` — extends lease, returns any new team notes.
    - `mathdesk note <lease_id> --kind finding|status|problem "..."` — shares discoveries across models.
    - `mathdesk fail <lease_id> --pattern <tag> --strategy "..." --breaks-at "..." --salvage "..."` — logs each dead end when it happens, before trying the next approach.
-3. `mathdesk submit <lease_id> --summary "..." [--blind-reconstruction "..."]`
+   - `mathdesk propose --role <role> --reason "..."` — queues follow-up work for the next stateless strategist pass (nested CLI spawning of `claude`/`gemini`/`codex` is blocked by `guard.py`).
+3. `mathdesk submit <lease_id> --summary "..." [--blind-reconstruction "..."]` (or `escalate_task` via MCP when caps are reached)
    - For Gate 2 reviews: two-phase submit (`submit-blind` → reveals vault intent → `submit-verdict`).
+   - On escalation: packages a structured `≤ 2 KB` `handoff_digest` (git diff summary, last ≤3 compiler errors, strategies already tried) and advances the task tier, or marks it `blocked_needs_strategy` when tiers are exhausted.
    - Runs AgentRx trace audit, updates SQLite, and re-renders Obsidian `_Dashboard.md` / `_Failures.md`.
+
+### 7.1 Deterministic Policy Router, Quota Pacing & Stateless Strategist
+- **Tiered Routing Policies (`learning/router.py`):** Maps `(role, subkind, tier)` to ordered provider/model specs (`cascade_v1` default, `claude_sticky_v2`, and `baseline_always_frontier` for benchmarking). Priority order is `reviewer > policy_author > author (escalated) > author (tier 1) > explorer > proof_writer > strategist`. Frontier Codex (`gpt`) is excluded from Tier 1 across worker roles so fast/cheap models handle initial attempts and Codex is reserved for Tier 3 escalations and independent Gate 2 reviews.
+- **Rolling-Window Quota Ledger (`quota_ledger` & `mathdesk quota`):** Tracks per-provider token burn over rolling 5-hour and 7-day windows. At `quota_soft_cap_pct` (default `0.80`), non-reserved Tier 1/2 work backs off and yields to fallback providers, reserving the top 20% headroom for Tier 3 escalations and Gate 2 reviews.
+- **Sticky Cache Affinity & Early Stopping:** Records `last_model_family` on each task to keep warm provider caches across retries, and stops workers early when `same_error_cap` (default 2 identical normalized Lean error hashes) or `turn_cap` (with a progress grace window when error counts decrease) is reached.
+- **Stateless Strategist & Live Swarm Controls (`desk_controls`):** Strategists run read/ticket-only and trigger only when `blocked_needs_strategy` tasks exist, the execution queue is empty, or `followup_proposals` are pending. Live dashboard controls (`max_active_leases`, non-blocking `checkpoint_every_n_leases` strategy audit tasks, `swarm_paused`, `require_red_team`, and stale-session reaping) govern all connected MCP agents in real time.
+- **Counterfactual Routing Benchmark (`evals/routing_bench/`):** Frozen 30-task replay suite (`harness.py`, `tasks.json`) comparing `cascade_v1`, `claude_sticky_v2`, and `baseline_always_frontier` on Gate 1 pass rate, Codex 5h burn reduction (≥60% target), cache-adjusted tokens per verified claim, prompt cache hit ratio (≥70%), and escalation precision (≥50%).
 
 ---
 
@@ -242,7 +254,7 @@ Every model uses the exact same **agent-pull** loop (via MCP tools or `mathdesk`
 
 ### Local Web Dashboard (`http://127.0.0.1:8787`)
 Launched via `mathdesk serve` (or directly at the end of `mathdesk init --serve`), backed by FastAPI + Server-Sent Events (SSE) watching `desk.db`, `.mathdesk/traces/`, and the Obsidian project folder:
-- **Live Agent Activity & Collaboration Feed:** Active leases (GPT / Claude / Gemini), heartbeats, worktrees, shared team notes, and real-time AgentRx trace stream.
+- **Live Agent Activity, Swarm Controls & Collaboration Feed:** Active leases (GPT / Claude / Gemini), heartbeats, worktrees, live concurrency & Strategy Audit checkpoint controls (`desk_controls`), stale-session reaper, internal agent message board, shared team notes, and real-time AgentRx + `router_decision` trace stream.
 - **Interactive Obsidian + Lean Proof Graph:** Unified DAG combining Obsidian `claims/*.md` links with Lean's extracted `declarations.json` dependencies, color-coded by verification gate, with side-by-side rendered Obsidian proof prose, Lean source, and deep `obsidian://open?...` links.
 - **3-Gate Review & Human Sign-Off Panel:** Inspect blind reconstructions vs. intended claims and click **Sign Off** (writes `human_signoff: true` as *you*, never as an agent).
 - **Ontology:** The problem as goal, branches and claims with their gaps and dead ends, the shared lessons with Approve/Reject controls, and exactly what an agent on each claim receives.
@@ -286,15 +298,17 @@ Agentic Math/
       notation.py                # Readable names for Lean statements
     learning/
       auditor.py                 # AgentRx trace structural auditor
-      router.py                  # Role routing and takeover of stalled work
+      router.py                  # Deterministic policy router, quota pacing, escalation digests & takeover
       strategist.py              # Research Council and strategy proposals
     bridges/
       lefttosolve.py             # LeftToSolve problems: pull, heartbeat, submit, escalate
     hub.py                       # Cross-project registry (~/.mathdesk/)
     writing/
       compiler.py                # Topological proof-writing / exposition & LaTeX compiler
+  evals/
+    routing_bench/               # Frozen 30-task counterfactual routing benchmark (harness.py, tasks.json)
   templates/                     # Templates copied by `mathdesk init` (Obsidian notes, CI, hooks, join.txt, roles)
-  tests/                         # Unit + integration tests for mathdesk itself
+  tests/                         # Unit + integration tests for mathdesk itself (incl. test_router.py)
 ```
 
 ---
