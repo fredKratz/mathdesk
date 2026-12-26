@@ -279,3 +279,55 @@ def test_progress_stopping_lean_error_hash_and_telemetry(tmp_path: Path) -> None
     assert len(router_events) == 1
     assert router_events[0]["task_id"] == task["id"]
     assert router_events[0]["tier"] == 1
+
+
+def test_cli_bootstrap_routing_auto_quota_and_routing_stats(tmp_path: Path) -> None:
+    import json
+    from typer.testing import CliRunner
+    from mathdesk.cli import app
+    from mathdesk.learning.router import compute_routing_stats, record_lease_quota_if_missing
+
+    cfg, db = _make_desk(tmp_path)
+    task = db.create_task("author", "CLI routed task", subkind="tactic_fix")
+    runner = CliRunner()
+
+    # 1. CLI bootstrap enforces Tier 1 Codex exclusion via route_next_task
+    res_codex = runner.invoke(
+        app,
+        ["bootstrap", "--model", "gpt-5.4", "--harness", "codex", "--session", "cli-gpt", "--repo", str(cfg.repo_path)],
+    )
+    assert res_codex.exit_code == 0
+    payload_codex = json.loads(res_codex.output)
+    assert payload_codex["assigned"] is False
+    assert payload_codex["status"] == "backoff"
+
+    # 2. Gemini CLI bootstrap leases Tier 1 task, returns routing_decision + emits router_decision trace
+    res_gem = runner.invoke(
+        app,
+        ["bootstrap", "--model", "gemini-neon", "--harness", "gemini-cli", "--session", "cli-gem", "--repo", str(cfg.repo_path)],
+    )
+    assert res_gem.exit_code == 0
+    payload_gem = json.loads(res_gem.output)
+    assert payload_gem["assigned"] is True
+    assert payload_gem["routing_decision"]["tier"] == 1
+    assert payload_gem["task"]["id"] == task["id"]
+    lease_id = payload_gem["lease"]["id"]
+
+    # 3. Releasing lease auto-records estimated quota once (no double counting)
+    res_rel = runner.invoke(
+        app,
+        ["release", lease_id, "--handoff", "Handing off after partial progress on Lemma", "--repo", str(cfg.repo_path)],
+    )
+    assert res_rel.exit_code == 0
+    assert record_lease_quota_if_missing(cfg, db, lease_id, summary_text="dup") is None
+
+    # 4. routing-stats reports routed lease, router_decision event, and populated quota_ledger
+    res_stats = runner.invoke(app, ["routing-stats", "--repo", str(cfg.repo_path)])
+    assert res_stats.exit_code == 0
+    stats = json.loads(res_stats.output)
+    assert stats["leases"]["routed"]["total"] == 1
+    assert stats["leases"]["routed"]["released"] == 1
+    assert stats["router_telemetry"]["router_decision_events"] == 1
+    assert stats["quota"]["ledger_rows"] == 1
+    assert stats["quota"]["providers"]["gemini"]["used_5h"] > 0
+    assert compute_routing_stats(cfg, db)["quota"]["ledger_rows"] == 1

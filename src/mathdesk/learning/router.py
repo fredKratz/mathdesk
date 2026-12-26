@@ -286,6 +286,7 @@ def detect_meandering_alerts(
 # --- Deterministic Policy Router, Quota Pacing & Stateless Strategist (RFC v0.4) ---
 
 from datetime import datetime, timezone
+import json
 from mathdesk.db import AtomicityError, IndependenceError
 from mathdesk.hooks.tracer import append_router_decision
 from mathdesk.models import TaskStatus, normalize_model_family
@@ -717,5 +718,224 @@ def route_next_task(
         "status": "empty",
         "message": "No eligible open tasks for this model/session.",
         "quota_headroom": headroom,
+    }
+
+
+_ROLE_BASELINE_TOKENS: dict[str, tuple[int, int]] = {
+    # (base_tokens_in, base_tokens_out) per completed lease when no explicit provider telemetry is reported
+    Role.AUTHOR.value: (24_000, 3_500),
+    Role.EXPLORER.value: (18_000, 2_500),
+    Role.REVIEWER.value: (16_000, 2_000),
+    Role.POLICY_AUTHOR.value: (14_000, 2_000),
+    Role.PROOF_WRITER.value: (20_000, 4_000),
+    Role.STRATEGIST.value: (12_000, 1_800),
+}
+
+
+def record_lease_quota_if_missing(
+    config: ProjectConfig,
+    db: DeskDB,
+    lease_id: str,
+    *,
+    summary_text: str = "",
+    stop_reason: str = "submitted",
+) -> dict[str, Any] | None:
+    """Auto-record estimated token burn into quota_ledger on lease completion if not already recorded for run_id.
+
+    Avoids double-counting whenever an agent or harness explicitly called `record_quota` for the same `run_id`.
+    """
+    lease = db.get_lease(lease_id)
+    if not lease:
+        return None
+    run_id = lease.get("run_id") or ""
+    if run_id:
+        conn = db._connect()
+        try:
+            existing = conn.execute(
+                "SELECT 1 FROM quota_ledger WHERE run_id = ? LIMIT 1", (run_id,)
+            ).fetchone()
+            if existing:
+                return None
+        finally:
+            conn.close()
+
+    role = lease.get("role", "explorer")
+    base_in, base_out = _ROLE_BASELINE_TOKENS.get(role, (16_000, 2_000))
+    tier = 1
+    cache_sticky = False
+    turn_count = 0
+
+    task_id = lease.get("task_id") or ""
+    if task_id:
+        conn = db._connect()
+        try:
+            trow = conn.execute(
+                "SELECT current_tier, turn_count, last_model_family FROM tasks WHERE id = ?", (task_id,)
+            ).fetchone()
+            if trow:
+                tier = int(trow["current_tier"] or 1)
+                turn_count = int(trow["turn_count"] or 0)
+                cache_sticky = bool(trow["last_model_family"] == lease.get("model_family"))
+        finally:
+            conn.close()
+
+    # Scale estimate modestly by trace activity (tool calls / run-check turns) and summary size
+    trace_events = 0
+    trace_bytes = 0
+    if run_id:
+        tp = config.traces_dir / f"{run_id}.jsonl"
+        if tp.is_file():
+            raw = tp.read_text(encoding="utf-8", errors="ignore")
+            trace_bytes = len(raw.encode("utf-8"))
+            for line in raw.splitlines():
+                if not line.strip():
+                    continue
+                trace_events += 1
+                try:
+                    ev = json.loads(line)
+                    if ev.get("event") == "router_decision" and ev.get("cache_sticky"):
+                        cache_sticky = True
+                except json.JSONDecodeError:
+                    pass
+
+    activity_mult = 1.0 + min(2.0, 0.12 * max(0, trace_events - 1) + 0.15 * turn_count)
+    tier_mult = {1: 0.85, 2: 1.1, 3: 1.35}.get(tier, 1.0)
+    if stop_reason == "released":
+        tier_mult *= 0.6
+    est_in = int(base_in * activity_mult * tier_mult + trace_bytes // 4)
+    est_out = int(base_out * activity_mult * tier_mult + len(summary_text) // 3)
+    cache_ratio = 0.72 if cache_sticky else 0.50
+    est_cached = int(est_in * cache_ratio)
+
+    return db.record_quota_usage(
+        lease.get("model_family") or lease.get("model_id") or "unknown",
+        model_id=lease.get("model_id") or "",
+        tokens_in=est_in,
+        tokens_cached=est_cached,
+        tokens_out=est_out,
+        run_id=run_id,
+        task_id=task_id,
+        role=role,
+        tier=tier,
+    )
+
+
+def compute_routing_stats(config: ProjectConfig, db: DeskDB) -> dict[str, Any]:
+    """Compute live routing efficiency, lease completion rates, escalation telemetry, and quota headroom."""
+    # 1. Scan traces for router_decision events
+    routed_run_ids: set[str] = set()
+    tier_counts: dict[str, int] = {"1": 0, "2": 0, "3": 0}
+    sticky_hits = 0
+    rd_count = 0
+    if config.traces_dir.is_dir():
+        for tp in config.traces_dir.glob("*.jsonl"):
+            for line in tp.read_text(encoding="utf-8", errors="ignore").splitlines():
+                if "router_decision" not in line:
+                    continue
+                try:
+                    ev = json.loads(line)
+                except json.JSONDecodeError:
+                    continue
+                if ev.get("event") != "router_decision":
+                    continue
+                rd_count += 1
+                rid = ev.get("run_id") or tp.stem
+                routed_run_ids.add(rid)
+                tkey = str(int(ev.get("tier", 1)))
+                tier_counts[tkey] = tier_counts.get(tkey, 0) + 1
+                if ev.get("cache_sticky"):
+                    sticky_hits += 1
+
+    conn = db._connect()
+    try:
+        leases = [dict(r) for r in conn.execute("SELECT * FROM leases").fetchall()]
+        tasks = [dict(r) for r in conn.execute("SELECT * FROM tasks").fetchall()]
+        claims = [dict(r) for r in conn.execute("SELECT status FROM claims").fetchall()]
+        quota_rows = int(conn.execute("SELECT COUNT(*) FROM quota_ledger").fetchone()[0])
+        followups = int(conn.execute("SELECT COUNT(*) FROM followup_proposals").fetchone()[0])
+    finally:
+        conn.close()
+
+    def _bucket_summary(rows: list[dict[str, Any]]) -> dict[str, Any]:
+        counts = {"total": len(rows), "submitted": 0, "expired": 0, "released": 0, "active": 0}
+        for r in rows:
+            st = r.get("status", "")
+            if st in counts:
+                counts[st] += 1
+        terminal = counts["submitted"] + counts["expired"] + counts["released"]
+        counts["submit_rate_pct"] = round(100.0 * counts["submitted"] / terminal, 2) if terminal else 0.0
+        return counts
+
+    routed_leases = [l for l in leases if l.get("run_id") in routed_run_ids]
+    unrouted_leases = [l for l in leases if l.get("run_id") not in routed_run_ids]
+
+    by_fam_role: dict[str, list[dict[str, Any]]] = {}
+    for l in leases:
+        key = f"{l.get('model_family', 'unknown')}:{l.get('role', 'unknown')}"
+        by_fam_role.setdefault(key, []).append(l)
+    family_role_summary = {k: _bucket_summary(v) for k, v in sorted(by_fam_role.items())}
+
+    # Task escalation & run-check progress telemetry
+    escalated_tasks = sum(1 for t in tasks if int(t.get("current_tier") or 1) > 1)
+    digest_tasks = sum(1 for t in tasks if (t.get("handoff_digest") or "").strip())
+    run_check_tasks = sum(1 for t in tasks if int(t.get("turn_count") or 0) > 0)
+    same_error_hits = sum(
+        1 for t in tasks if int(t.get("same_error_count") or 0) >= int(config.same_error_cap or 2)
+    )
+    blocked_strategy = sum(1 for t in tasks if t.get("status") == TaskStatus.BLOCKED_NEEDS_STRATEGY)
+
+    # Quota headroom per provider
+    providers = list(dict.fromkeys([*(config.models or []), "claude", "gpt", "gemini"]))
+    quota_headroom: dict[str, Any] = {}
+    for p in providers:
+        lim5 = int(config.quota_5h_tokens.get(p, 2_000_000))
+        lim7 = int(config.quota_7d_tokens.get(p, 20_000_000))
+        quota_headroom[p] = db.get_quota_headroom(
+            p, limit_5h=lim5, limit_7d=lim7, soft_cap_pct=config.quota_soft_cap_pct
+        )
+
+    # Outcome yield
+    claim_counts: dict[str, int] = {}
+    for c in claims:
+        st = c["status"]
+        claim_counts[st] = claim_counts.get(st, 0) + 1
+    verified_claims = (
+        claim_counts.get("gate1_pass", 0)
+        + claim_counts.get("gate2_pass", 0)
+        + claim_counts.get("signed_off", 0)
+    )
+    total_submitted = sum(1 for l in leases if l.get("status") == "submitted")
+
+    return {
+        "project": config.project_name,
+        "routing_enabled": config.routing_enabled,
+        "routing_policy": config.routing_policy_name,
+        "leases": {
+            "overall": _bucket_summary(leases),
+            "routed": _bucket_summary(routed_leases),
+            "unrouted": _bucket_summary(unrouted_leases),
+            "by_family_role": family_role_summary,
+        },
+        "router_telemetry": {
+            "router_decision_events": rd_count,
+            "tier_counts": tier_counts,
+            "sticky_cache_hits": sticky_hits,
+            "sticky_cache_hit_rate_pct": round(100.0 * sticky_hits / rd_count, 2) if rd_count else 0.0,
+            "escalated_tasks": escalated_tasks,
+            "tasks_with_handoff_digest": digest_tasks,
+            "tasks_with_run_check_progress": run_check_tasks,
+            "same_error_cap_hits": same_error_hits,
+            "blocked_needs_strategy": blocked_strategy,
+            "followup_proposals": followups,
+        },
+        "quota": {
+            "ledger_rows": quota_rows,
+            "providers": quota_headroom,
+        },
+        "outcomes": {
+            "claims_by_status": claim_counts,
+            "verified_claims": verified_claims,
+            "verified_claims_per_submitted_lease": round(verified_claims / total_submitted, 3) if total_submitted else 0.0,
+        },
     }
 

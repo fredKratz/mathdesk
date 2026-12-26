@@ -28,10 +28,17 @@ from mathdesk.learning.harness2 import (
     reflect_to_persistent_harness,
 )
 from mathdesk.learning.hierarchy import distill_learnings, get_hierarchical_skill_stack
-from mathdesk.learning.router import build_handoff_digest, route_next_task, should_trigger_strategist
+from mathdesk.learning.router import (
+    build_handoff_digest,
+    compute_routing_stats,
+    record_lease_quota_if_missing,
+    route_next_task,
+    should_trigger_strategist,
+)
 from mathdesk.learning.skillopt import ensure_best_skill
 from mathdesk.lean import run_lean_check
 from mathdesk.learning.strategist import (
+    approve_strategy_proposal,
     create_strategy_proposal,
     list_council_messages,
     list_strategy_proposals,
@@ -365,6 +372,7 @@ def build_mcp_server(repo_root: Path | None = None) -> MCPServer:
         )
         if res["claim_id"]:
             sync_claim_note_from_db(cfg, db, res["claim_id"])
+        record_lease_quota_if_missing(cfg, db, lease_id, summary_text=summary, stop_reason="submitted")
         sync_all_views(cfg, db)
         return {"submitted": True, **res}
 
@@ -404,6 +412,7 @@ def build_mcp_server(repo_root: Path | None = None) -> MCPServer:
         review_path = write_review_note(cfg, res)
         if res["claim_id"]:
             sync_claim_note_from_db(cfg, db, res["claim_id"])
+        record_lease_quota_if_missing(cfg, db, lease_id, summary_text=reproduced_commands, stop_reason="submitted")
         sync_all_views(cfg, db)
         trace_audit = (
             audit_summary(cfg.traces_dir, lease["run_id"], lease["role"]) if lease else {"clean": True}
@@ -614,6 +623,7 @@ def build_mcp_server(repo_root: Path | None = None) -> MCPServer:
             lease_id=lease_id,
             failed_model_family=lease["model_family"],
         )
+        record_lease_quota_if_missing(cfg, db, lease_id, summary_text=digest, stop_reason="escalated")
         sync_all_views(cfg, db)
         return res
 
@@ -660,5 +670,11 @@ def build_mcp_server(repo_root: Path | None = None) -> MCPServer:
             )
             res["progress"] = prog
         return res
+
+    @mcp.tool()
+    @_report_refusals
+    def routing_stats() -> dict[str, Any]:
+        """Return live routing efficiency metrics: routed vs unrouted lease submit rates, tiering, cache stickiness, and quota headroom."""
+        return compute_routing_stats(cfg, db)
 
     return mcp

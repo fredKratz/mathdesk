@@ -476,24 +476,43 @@ def cmd_bootstrap(
     repo: Optional[Path] = typer.Option(None, "--repo"),
 ) -> None:
     """Agent-pull entrypoint: lease the next eligible task with Failure Wiki and notes."""
+    from mathdesk.learning.router import route_next_task
+
     cfg, db = _ctx(repo)
     allow_sub = bool(subagent and cfg.allow_subagent_review)
     try:
-        res = db.claim_next_task(
-            model_id=model,
-            agent_harness=harness,
-            session_id=session,
-            preferred_role=role.value if role else None,
-            claim_id=claim,
-            task_id=task,
-            is_subagent=allow_sub,
-        )
+        if cfg.routing_enabled:
+            res = route_next_task(
+                cfg,
+                db,
+                model_id=model,
+                agent_harness=harness,
+                session_id=session,
+                preferred_role=role.value if role else None,
+                claim_id=claim,
+                task_id=task,
+                is_subagent=allow_sub,
+            )
+            if not res.get("assigned"):
+                typer.echo(json.dumps(res, indent=2))
+                return
+        else:
+            raw = db.claim_next_task(
+                model_id=model,
+                agent_harness=harness,
+                session_id=session,
+                preferred_role=role.value if role else None,
+                claim_id=claim,
+                task_id=task,
+                is_subagent=allow_sub,
+            )
+            if raw is None:
+                typer.echo(json.dumps({"assigned": False}))
+                return
+            res = raw
     except (IndependenceError, AtomicityError) as exc:
         console.print(f"[red]Blocked:[/red] {exc}")
         raise typer.Exit(code=2)
-    if res is None:
-        typer.echo(json.dumps({"assigned": False}))
-        return
     append_trace_event(
         cfg.traces_dir,
         res["lease"]["run_id"],
@@ -509,6 +528,8 @@ def cmd_bootstrap(
             {
                 "assigned": True,
                 "mode": cfg.mode,
+                "prompt_prefix_order": ["repo_rules", "statement_lean", "dynamic_ticket_and_ontology"],
+                "pinned_statement_file": cfg.pinned_statement_file,
                 "skill_version": skill_stack["global_version"],
                 "best_skill": skill_stack["global_skill"],
                 "domain_tag": skill_stack["domain_tag"],
@@ -543,8 +564,11 @@ def cmd_release(
     repo: Optional[Path] = typer.Option(None, "--repo"),
 ) -> None:
     """Explicitly release an active lease and reopen its task immediately with a handoff note."""
+    from mathdesk.learning.router import record_lease_quota_if_missing
+
     cfg, db = _ctx(repo)
     res = db.release_lease(lease_id, handoff)
+    record_lease_quota_if_missing(cfg, db, lease_id, summary_text=handoff, stop_reason="released")
     sync_all_views(cfg, db)
     typer.echo(json.dumps(res, indent=2))
 
@@ -633,6 +657,9 @@ def cmd_submit(
         err_console.print(res["warning"], style="yellow", markup=False)
     if res["claim_id"]:
         sync_claim_note_from_db(cfg, db, res["claim_id"])
+    from mathdesk.learning.router import record_lease_quota_if_missing
+
+    record_lease_quota_if_missing(cfg, db, lease_id, summary_text=summary, stop_reason="submitted")
     sync_all_views(cfg, db)
     typer.echo(json.dumps(res, indent=2))
 
@@ -817,6 +844,9 @@ def cmd_submit_verdict(
     note_path = write_review_note(cfg, res)
     if res["claim_id"]:
         sync_claim_note_from_db(cfg, db, res["claim_id"])
+    from mathdesk.learning.router import record_lease_quota_if_missing
+
+    record_lease_quota_if_missing(cfg, db, lease_id, summary_text=reproduced, stop_reason="submitted")
     sync_all_views(cfg, db)
     audit = audit_summary(cfg.traces_dir, lease["run_id"], lease["role"]) if lease else {"clean": True}
     typer.echo(json.dumps({**res, "review_note": str(note_path), "trace_audit": audit}, indent=2))
@@ -1470,3 +1500,14 @@ def cmd_quota(
         lim7 = int(cfg.quota_7d_tokens.get(p, 20_000_000))
         out[p] = db.get_quota_headroom(p, limit_5h=lim5, limit_7d=lim7, soft_cap_pct=cfg.quota_soft_cap_pct)
     typer.echo(json.dumps(out, indent=2))
+
+
+@app.command("routing-stats")
+def cmd_routing_stats(
+    repo: Optional[Path] = typer.Option(None, "--repo"),
+) -> None:
+    """Report live routing efficiency: routed vs unrouted lease submit rates, tiering, cache stickiness, and quota."""
+    from mathdesk.learning.router import compute_routing_stats
+
+    cfg, db = _ctx(repo)
+    typer.echo(json.dumps(compute_routing_stats(cfg, db), indent=2))
