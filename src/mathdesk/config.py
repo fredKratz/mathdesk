@@ -51,6 +51,7 @@ class ProjectConfig(BaseModel):
     )
     same_error_cap: int = 2
     sticky_cache_affinity: bool = True
+    tier1_failover_grace_minutes: int = 5
     lease_ttl_minutes: int = 30
     dashboard_port: int = 8787
     harness_version: str = "v0.1.0"
@@ -123,6 +124,7 @@ class ProjectConfig(BaseModel):
             f"quota_soft_cap_pct = {self.quota_soft_cap_pct}\n"
             f"same_error_cap = {self.same_error_cap}\n"
             f"sticky_cache_affinity = {'true' if self.sticky_cache_affinity else 'false'}\n"
+            f"tier1_failover_grace_minutes = {self.tier1_failover_grace_minutes}\n"
             f"lease_ttl_minutes = {self.lease_ttl_minutes}\n"
             f"dashboard_port = {self.dashboard_port}\n"
             f'harness_version = "{self.harness_version}"\n'

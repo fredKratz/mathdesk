@@ -376,8 +376,8 @@ ROUTING_POLICIES: dict[str, dict[tuple[str, str, int], list[str]]] = {
         ("policy_author", "", 1): ["gemini:neon", "claude:sonnet"],
         ("policy_author", "", 2): ["claude:sonnet", "claude:opus"],
         ("policy_author", "", 3): ["claude:opus"],
-        ("proof_writer", "", 1): ["claude:sonnet"],
-        ("proof_writer", "", 2): ["claude:opus"],
+        ("proof_writer", "", 1): ["claude:sonnet", "gemini:neon"],
+        ("proof_writer", "", 2): ["claude:opus", "gemini:argon"],
         ("reviewer", "", 1): ["gemini:neon", "claude:sonnet", "gpt:codex-mini"],
         ("reviewer", "", 2): ["claude:opus", "gemini:argon", "gpt:codex-frontier"],
         ("strategist", "", 1): ["claude:opus", "gemini:argon"],
@@ -609,8 +609,10 @@ def route_next_task(
         role = cand["role"]
         subkind = cand.get("subkind", "")
         reserve_allowed = (tier >= 3) or (role == Role.REVIEWER)
+        failover_reason = ""
 
-        # Protect Codex/GPT from Tier 1 burn unless caller explicitly targeted a task_id or policy allows it
+        # Protect Codex/GPT from Tier 1 burn while a preferred Tier 1 provider is available,
+        # but fail over automatically if all preferred providers are capped or the task has waited past grace.
         if config.routing_enabled and not task_id and tier == 1 and role != Role.REVIEWER:
             policy_specs = get_policy_candidates(role, subkind, tier, policy_name=config.routing_policy_name)
             allowed_t1_fams = {normalize_model_family(s.split(":")[0]) for s in policy_specs}
@@ -618,16 +620,32 @@ def route_next_task(
                 fallback, _ = pick_fallback_provider(
                     config, db, role=role, subkind=subkind, tier=tier, exclude_families={family}
                 )
-                backoff_info = {
-                    "assigned": False,
-                    "status": "backoff",
-                    "reason": f"provider '{family}' is excluded from Tier 1 for {role}:{subkind or 'default'} under policy '{config.routing_policy_name}'",
-                    "provider": family,
-                    "fallback_provider": fallback,
-                    "quota_headroom": headroom,
-                    "candidate_task_id": cand["id"],
-                }
-                continue
+                task_age_mins = 0.0
+                created_raw = cand.get("created_at") or ""
+                if created_raw:
+                    try:
+                        cdt = datetime.fromisoformat(created_raw)
+                        if cdt.tzinfo is None:
+                            cdt = cdt.replace(tzinfo=timezone.utc)
+                        task_age_mins = max(0.0, (datetime.now(timezone.utc) - cdt).total_seconds() / 60.0)
+                    except ValueError:
+                        task_age_mins = 0.0
+                grace = max(0, int(getattr(config, "tier1_failover_grace_minutes", 5)))
+                if fallback is None:
+                    failover_reason = "preferred_providers_capped"
+                elif grace > 0 and task_age_mins >= grace:
+                    failover_reason = "starvation_grace_elapsed"
+                else:
+                    backoff_info = {
+                        "assigned": False,
+                        "status": "backoff",
+                        "reason": f"provider '{family}' is excluded from Tier 1 for {role}:{subkind or 'default'} under policy '{config.routing_policy_name}'",
+                        "provider": family,
+                        "fallback_provider": fallback,
+                        "quota_headroom": headroom,
+                        "candidate_task_id": cand["id"],
+                    }
+                    continue
 
         # Leaky-bucket 80% soft-cap pacing (reserve top 20% for Tier 3 escalations & Gate 2 reviewers)
         if config.routing_enabled and (headroom["hard_capped"] or (headroom["soft_capped"] and not reserve_allowed)):
@@ -689,7 +707,7 @@ def route_next_task(
             tier=tier,
             assigned_model=model_id,
             quota_headroom_pct=headroom["headroom_pct"],
-            stop_reason="leased",
+            stop_reason=failover_reason or "leased",
             cache_sticky=sticky_hit,
         )
         return {
@@ -705,6 +723,7 @@ def route_next_task(
                 "subkind": subkind,
                 "cache_sticky": sticky_hit,
                 "headroom_pct": headroom["headroom_pct"],
+                "failover_reason": failover_reason,
             },
             **res,
         }

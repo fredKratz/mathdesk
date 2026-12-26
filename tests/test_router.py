@@ -331,3 +331,33 @@ def test_cli_bootstrap_routing_auto_quota_and_routing_stats(tmp_path: Path) -> N
     assert stats["quota"]["ledger_rows"] == 1
     assert stats["quota"]["providers"]["gemini"]["used_5h"] > 0
     assert compute_routing_stats(cfg, db)["quota"]["ledger_rows"] == 1
+
+
+def test_tier1_failover_when_preferred_providers_capped_or_starved(tmp_path: Path) -> None:
+    cfg, db = _make_desk(
+        tmp_path,
+        quota_5h_tokens={"gemini": 100_000, "claude": 100_000, "gpt": 100_000},
+        quota_soft_cap_pct=0.80,
+        tier1_failover_grace_minutes=5,
+    )
+    # 1. Both Claude and Gemini exceed soft cap -> Codex (gpt) immediately takes over Tier 1 (no stall)
+    db.record_quota_usage("claude", model_id="claude-sonnet-4", tokens_in=85_000, tokens_out=0)
+    db.record_quota_usage("gemini", model_id="gemini-neon", tokens_in=85_000, tokens_out=0)
+    t1 = db.create_task("author", "Formalize L40", subkind="formalize")
+    res_cap = route_next_task(cfg, db, model_id="gpt-5.4", agent_harness="codex", session_id="gpt-failover-1")
+    assert res_cap["assigned"] is True
+    assert res_cap["task"]["id"] == t1["id"]
+    assert res_cap["routing_decision"]["failover_reason"] == "preferred_providers_capped"
+
+    # 2. Fresh desk where preferred providers have headroom on paper, but task has waited >= 5 min -> Codex takes over
+    cfg2, db2 = _make_desk(tmp_path / "starved", tier1_failover_grace_minutes=5)
+    t2 = db2.create_task("author", "Starved Tier 1 task", subkind="formalize")
+    with db2.transaction() as conn:
+        conn.execute(
+            "UPDATE tasks SET created_at = '2026-01-01T00:00:00+00:00' WHERE id = ?",
+            (t2["id"],),
+        )
+    res_starve = route_next_task(cfg2, db2, model_id="gpt-5.4", agent_harness="codex", session_id="gpt-failover-2")
+    assert res_starve["assigned"] is True
+    assert res_starve["task"]["id"] == t2["id"]
+    assert res_starve["routing_decision"]["failover_reason"] == "starvation_grace_elapsed"
