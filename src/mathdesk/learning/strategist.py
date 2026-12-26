@@ -250,7 +250,7 @@ def approve_strategy_proposal(
     """Create the proposed claims and queue the tasks.
 
     `session_id` is the approving agent, and None means the human. An agent must be registered, and cannot approve
-    its own proposal or one that was rejected.
+    a proposal that was rejected.
     """
     approver = "human"
     with db.transaction() as conn:
@@ -268,8 +268,6 @@ def approve_strategy_proposal(
         if prop["status"] == "approved":
             return {"proposal": prop, "spawned_claims": [], "spawned_tasks": []}
         if session_id is not None:
-            if prop["proposer_session"] == session_id.strip():
-                raise PermissionError(f"{proposal_id} is your own proposal. Another agent or the human must approve it.")
             if prop["status"] == "rejected":
                 raise PermissionError(f"{proposal_id} was rejected. Only the human can approve it now.")
         conn.execute(

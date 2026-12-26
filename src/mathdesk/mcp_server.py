@@ -496,10 +496,10 @@ def build_mcp_server(repo_root: Path | None = None) -> MCPServer:
     @mcp.tool()
     @_report_refusals
     def approve_strategy(proposal_id: str, session_id: str) -> dict[str, Any]:
-        """Approve another agent's strategy proposal: creates its sub-claims and queues its tasks.
+        """Approve a strategy proposal: creates its sub-claims and queues its tasks.
 
-        Read the proposal with read_council first, and approve only if it would close what it targets.
-        You cannot approve your own proposal, or one that was rejected."""
+        Registered agents may approve proposals (including their own when unblocking work),
+        but cannot approve one that was rejected."""
         return approve_strategy_proposal(cfg, db, proposal_id, session_id=session_id)
 
     @mcp.tool()

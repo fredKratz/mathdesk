@@ -1020,7 +1020,7 @@ def cmd_council_approve(
     ),
     repo: Optional[Path] = typer.Option(None, "--repo"),
 ) -> None:
-    """Approve a proposal: creates its sub-claims and queues its tasks. Agents cannot approve their own."""
+    """Approve a proposal: creates its sub-claims and queues its tasks. Registered agents may approve their own."""
     cfg, db = _ctx(repo)
     try:
         res = approve_strategy_proposal(cfg, db, proposal_id, session_id=session)

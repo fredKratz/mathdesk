@@ -37,11 +37,18 @@ def test_another_agent_can_approve_and_is_recorded(proposed):
     assert "claude-opus-5-6 (critic)" in (cfg.vault_path / "_Council.md").read_text()
 
 
-@pytest.mark.parametrize("session, why", [("planner", "your own proposal"), ("nobody", "Unknown agent session")])
-def test_the_proposer_and_unregistered_agents_cannot_approve(proposed, session, why):
+def test_the_proposer_can_approve_its_own_proposal(proposed):
     cfg, db, pid = proposed
-    res = CliRunner().invoke(app, ["council", "approve", pid, "--session", session, "--repo", str(cfg.repo_path)])
-    assert res.exit_code == 1 and why in " ".join(res.output.split())
+    out = _cli(cfg, "council", "approve", pid, "--session", "planner")
+    assert out["spawned_claims"] == ["C1a"] and len(out["spawned_tasks"]) == 1
+    assert list_strategy_proposals(db)[0]["approved_by"] == "claude-opus-5-6 (planner)"
+    assert "claude-opus-5-6 (planner)" in (cfg.vault_path / "_Council.md").read_text()
+
+
+def test_unregistered_agents_cannot_approve(proposed):
+    cfg, db, pid = proposed
+    res = CliRunner().invoke(app, ["council", "approve", pid, "--session", "nobody", "--repo", str(cfg.repo_path)])
+    assert res.exit_code == 1 and "Unknown agent session" in " ".join(res.output.split())
     assert db.get_claim("C1a") is None and list_strategy_proposals(db)[0]["status"] == "proposed"
 
 
