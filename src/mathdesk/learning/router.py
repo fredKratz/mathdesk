@@ -523,11 +523,12 @@ def pick_fallback_provider(
     exclude_families: set[str] | None = None,
     policy_name: str | None = None,
 ) -> tuple[str | None, dict[str, Any] | None]:
-    """Select the highest-priority eligible provider under soft-cap (or reserve band for Tier 3 / reviewer)."""
+    """Select the eligible provider with the most remaining headroom under soft-cap (or reserve band for Tier 3 / reviewer)."""
     excl = set(exclude_families or ())
     specs = get_policy_candidates(role, subkind, tier, policy_name=policy_name or config.routing_policy_name)
     reserve_allowed = (tier >= 3) or (role == Role.REVIEWER)
-    for spec in specs:
+    eligible: list[tuple[float, int, str, dict[str, Any]]] = []
+    for idx, spec in enumerate(specs):
         fam = normalize_model_family(spec.split(":")[0])
         if fam in excl:
             continue
@@ -536,8 +537,12 @@ def pick_fallback_provider(
             continue
         if hr["soft_capped"] and not reserve_allowed:
             continue
-        return spec, hr
-    return None, None
+        eligible.append((float(hr["headroom_pct"]), -idx, spec, hr))
+    if not eligible:
+        return None, None
+    eligible.sort(reverse=True)
+    _, _, best_spec, best_hr = eligible[0]
+    return best_spec, best_hr
 
 
 def route_next_task(
@@ -559,18 +564,40 @@ def route_next_task(
     family = normalize_model_family(model_id)
     headroom = _provider_headroom(config, db, family)
 
-    # Role isolation: strategist sessions can never lease execution work
+    # Role isolation & anti-marathon session lease cap
     sess = None
+    session_leases = 0
     conn = db._connect()
     try:
         srow = conn.execute("SELECT pinned_role FROM agent_sessions WHERE session_id = ?", (session_id,)).fetchone()
         sess = dict(srow) if srow else None
+        if config.routing_enabled and int(getattr(config, "max_leases_per_session", 0)) > 0:
+            session_leases = int(
+                conn.execute(
+                    "SELECT COUNT(*) FROM leases WHERE session_id = ? AND created_at >= datetime('now', '-6 hours')",
+                    (session_id,),
+                ).fetchone()[0]
+            )
     finally:
         conn.close()
     if sess and sess["pinned_role"] == Role.STRATEGIST and preferred_role and preferred_role != Role.STRATEGIST:
         raise IndependenceError(
             f"Role isolation: strategist session '{session_id}' cannot lease '{preferred_role}' work."
         )
+    max_per_sess = int(getattr(config, "max_leases_per_session", 0))
+    if config.routing_enabled and max_per_sess > 0 and session_leases >= max_per_sess:
+        return {
+            "assigned": False,
+            "status": "reset_session",
+            "reason": (
+                f"Session '{session_id}' reached max_leases_per_session ({session_leases}/{max_per_sess}) in the last 6h. "
+                "Start a fresh conversation/subagent with a new --session ID to prevent marathon context-window burn."
+            ),
+            "session_id": session_id,
+            "session_leases": session_leases,
+            "max_leases_per_session": max_per_sess,
+            "quota_headroom": headroom,
+        }
 
     # Fetch open candidates matching explicit filters
     open_tasks = db.list_tasks(status=TaskStatus.OPEN)
@@ -724,6 +751,7 @@ def route_next_task(
                 "cache_sticky": sticky_hit,
                 "headroom_pct": headroom["headroom_pct"],
                 "failover_reason": failover_reason,
+                "session_leases_remaining": max(0, max_per_sess - (session_leases + 1)) if max_per_sess > 0 else None,
             },
             **res,
         }

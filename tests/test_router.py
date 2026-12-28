@@ -361,3 +361,46 @@ def test_tier1_failover_when_preferred_providers_capped_or_starved(tmp_path: Pat
     assert res_starve["assigned"] is True
     assert res_starve["task"]["id"] == t2["id"]
     assert res_starve["routing_decision"]["failover_reason"] == "starvation_grace_elapsed"
+
+
+def test_session_lease_cap_and_calibrated_gemini_quota_pacing(tmp_path: Path) -> None:
+    from mathdesk.learning.router import pick_fallback_provider
+
+    cfg, db = _make_desk(tmp_path, max_leases_per_session=2)
+    # Verify tightened default 5h cap for Gemini (150k)
+    assert cfg.quota_5h_tokens["gemini"] == 150_000
+
+    # 1. Single session can take at most max_leases_per_session=2 leases before forced context reset
+    for i in range(3):
+        db.create_task("explorer", f"Explore item {i}", subkind="experiment")
+
+    r1 = route_next_task(cfg, db, model_id="gemini-neon", agent_harness="gemini-cli", session_id="marathon-1")
+    assert r1["assigned"] is True
+    assert r1["routing_decision"]["session_leases_remaining"] == 1
+    db.release_lease(r1["lease"]["id"], "Finished first exploration step cleanly")
+
+    r2 = route_next_task(cfg, db, model_id="gemini-neon", agent_harness="gemini-cli", session_id="marathon-1")
+    assert r2["assigned"] is True
+    assert r2["routing_decision"]["session_leases_remaining"] == 0
+    db.release_lease(r2["lease"]["id"], "Finished second exploration step cleanly")
+
+    r3 = route_next_task(cfg, db, model_id="gemini-neon", agent_harness="gemini-cli", session_id="marathon-1")
+    assert r3["assigned"] is False
+    assert r3["status"] == "reset_session"
+
+    # A fresh session ID leases immediately
+    r_fresh = route_next_task(cfg, db, model_id="gemini-neon", agent_harness="gemini-cli", session_id="fresh-2")
+    assert r_fresh["assigned"] is True
+
+    # 2. Gemini at 125k (> 80% of 150k default) hits soft cap and hands off to Claude
+    db.record_quota_usage("gemini", model_id="gemini-neon", tokens_in=125_000, tokens_out=0)
+    r_paced = route_next_task(cfg, db, model_id="gemini-neon", agent_harness="gemini-cli", session_id="fresh-3")
+    assert r_paced["assigned"] is False
+    assert r_paced["status"] == "backoff"
+    assert r_paced["fallback_provider"] == "claude:sonnet"
+
+    # 3. Headroom-aware balancing prefers provider with higher remaining headroom
+    cfg_bal, db_bal = _make_desk(tmp_path / "bal")
+    db_bal.record_quota_usage("gemini", model_id="gemini-neon", tokens_in=80_000, tokens_out=0)  # ~47% left
+    spec, _ = pick_fallback_provider(cfg_bal, db_bal, role="explorer", subkind="experiment", tier=1)
+    assert spec == "claude:sonnet"
