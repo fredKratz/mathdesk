@@ -404,3 +404,41 @@ def test_session_lease_cap_and_calibrated_gemini_quota_pacing(tmp_path: Path) ->
     db_bal.record_quota_usage("gemini", model_id="gemini-neon", tokens_in=80_000, tokens_out=0)  # ~47% left
     spec, _ = pick_fallback_provider(cfg_bal, db_bal, role="explorer", subkind="experiment", tier=1)
     assert spec == "claude:sonnet"
+
+
+def test_hook_context_resolves_run_id_without_env_vars(tmp_path: Path, monkeypatch) -> None:
+    from typer.testing import CliRunner
+    from mathdesk.cli import app
+    from mathdesk.hooks.tracer import resolve_hook_context
+
+    monkeypatch.delenv("MATHDESK_RUN_ID", raising=False)
+    monkeypatch.delenv("MATHDESK_LEASE_ID", raising=False)
+    cfg, db = _make_desk(tmp_path)
+    db.upsert_claim("L47", "l47", "Chain merge lemma", lean_file="work/L47/Lemma.lean")
+    db.upsert_claim("L48", "l48", "Matching decomp", lean_file="work/L48/Lemma.lean")
+    t1 = db.create_task("author", "Prove L47", claim_id="L47", allowed_paths=["work/L47/"])
+    t2 = db.create_task("author", "Prove L48", claim_id="L48", allowed_paths=["work/L48/"])
+
+    r1 = route_next_task(cfg, db, model_id="gemini-neon", agent_harness="gemini-cli", session_id="sess-l47", task_id=t1["id"])
+    r2 = route_next_task(cfg, db, model_id="claude-sonnet-4", agent_harness="claude-code", session_id="sess-l48", task_id=t2["id"])
+
+    # 1. Matches by hook payload session_id
+    run_id, lease_id, attr = resolve_hook_context(db, {"session_id": "sess-l48"})
+    assert run_id == r2["lease"]["run_id"] and lease_id == r2["lease"]["id"] and attr == "session"
+
+    # 2. Matches by file_path / command when session_id is absent (even with multiple concurrent leases!)
+    run_id2, lease_id2, attr2 = resolve_hook_context(
+        db, {"tool_name": "Bash", "tool_input": {"command": "lake env lean work/L47/Lemma.lean"}}
+    )
+    assert run_id2 == r1["lease"]["run_id"] and lease_id2 == r1["lease"]["id"] and attr2 == "path"
+
+    # 3. CLI `hook post-tool` writes into the resolved `<run_id>.jsonl`, NOT `unassigned.jsonl`
+    runner = CliRunner()
+    payload = json.dumps({"tool_name": "Bash", "tool_input": {"command": "lake env lean work/L47/Lemma.lean"}})
+    res = runner.invoke(app, ["hook", "post-tool", "--repo", str(cfg.repo_path)], input=payload)
+    assert res.exit_code == 0
+    events = load_trace(cfg.traces_dir, r1["lease"]["run_id"])
+    tool_events = [e for e in events if e["event"] == "tool_use"]
+    assert len(tool_events) == 1
+    assert tool_events[0]["attribution"] == "path"
+    assert not (cfg.traces_dir / "unassigned.jsonl").exists()

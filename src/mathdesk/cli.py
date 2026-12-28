@@ -30,7 +30,7 @@ from mathdesk.db import AtomicityError, DeskDB, IndependenceError
 from mathdesk.gate import GateRefused, gate_existing_submission, gated_author_submit, gated_review_verdict
 from mathdesk.git_ops import current_branch, head_sha, staged_files
 from mathdesk.hooks.guard import _is_policy_path, check_commit_atomicity, check_obsidian_updated, check_tool_use
-from mathdesk.hooks.tracer import append_trace_event
+from mathdesk.hooks.tracer import append_trace_event, resolve_hook_context
 from mathdesk.init_wizard import initialize_project
 from mathdesk.lean import check_environment, compute_decl_hash, run_gate1_check, run_repo_gate1
 from mathdesk.learning.auditor import audit_summary
@@ -1173,13 +1173,17 @@ def cmd_hook_pre_tool(repo: Optional[Path] = typer.Option(None, "--repo")) -> No
     payload = json.loads(raw) if raw else {}
     tool_name = str(payload.get("tool_name") or payload.get("name") or "")
     tool_input = payload.get("tool_input") or payload.get("input") or {}
-    lease_id = os.getenv("MATHDESK_LEASE_ID")
     branch = current_branch(Path.cwd())
+    run_id, lease_id, attribution = resolve_hook_context(db, payload, cwd=Path.cwd(), branch=branch)
 
     ok, reason = check_tool_use(cfg, db, tool_name=tool_name, tool_input=tool_input, lease_id=lease_id, branch=branch)
     if not ok:
-        run_id = os.getenv("MATHDESK_RUN_ID", "unassigned")
-        append_trace_event(cfg.traces_dir, run_id, "guard_block", {"tool": tool_name, "reason": reason})
+        append_trace_event(
+            cfg.traces_dir,
+            run_id,
+            "guard_block",
+            {"tool": tool_name, "reason": reason, "attribution": attribution},
+        )
         err_console.print(f"[red]MathDesk Guard Blocked:[/red] {reason}")
         raise typer.Exit(code=2)
 
@@ -1188,20 +1192,24 @@ def cmd_hook_pre_tool(repo: Optional[Path] = typer.Option(None, "--repo")) -> No
 def cmd_hook_post_tool(repo: Optional[Path] = typer.Option(None, "--repo")) -> None:
     """Claude/Gemini PostToolUse telemetry hook (AgentRx JSONL trace)."""
     try:
-        cfg, _ = _ctx(repo)
+        cfg, db = _ctx(repo)
     except FileNotFoundError:
         return
     raw = sys.stdin.read().strip()
     payload = json.loads(raw) if raw else {}
-    run_id = os.getenv("MATHDESK_RUN_ID", "unassigned")
+    branch = current_branch(Path.cwd())
+    run_id, lease_id, attribution = resolve_hook_context(db, payload, cwd=Path.cwd(), branch=branch)
+    tool_in = payload.get("tool_input") or payload.get("input") or {}
     append_trace_event(
         cfg.traces_dir,
         run_id,
         "tool_use",
         {
             "tool": payload.get("tool_name") or payload.get("name") or "",
-            "command": (payload.get("tool_input") or {}).get("command", ""),
-            "file_path": (payload.get("tool_input") or {}).get("file_path", ""),
+            "command": tool_in.get("command", ""),
+            "file_path": tool_in.get("file_path") or tool_in.get("path") or "",
+            "lease_id": lease_id or "",
+            "attribution": attribution,
         },
     )
 
@@ -1213,7 +1221,9 @@ def cmd_hook_on_stop(repo: Optional[Path] = typer.Option(None, "--repo")) -> Non
         cfg, db = _ctx(repo)
     except FileNotFoundError:
         return
-    lease_id = os.getenv("MATHDESK_LEASE_ID")
+    raw = sys.stdin.read().strip() if not sys.stdin.isatty() else ""
+    payload = json.loads(raw) if raw else {}
+    _, lease_id, _ = resolve_hook_context(db, payload, cwd=Path.cwd(), branch=current_branch(Path.cwd()))
     if lease_id:
         lease = db.get_lease(lease_id)
         if lease and lease["status"] == "active":
