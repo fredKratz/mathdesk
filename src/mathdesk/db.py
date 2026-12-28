@@ -234,6 +234,7 @@ CREATE TABLE IF NOT EXISTS session_compactions (
     model_id TEXT NOT NULL DEFAULT '',
     model_family TEXT NOT NULL DEFAULT '',
     leases_before INTEGER NOT NULL DEFAULT 0,
+    context_tokens_before INTEGER NOT NULL DEFAULT 0,
     digest TEXT NOT NULL,
     created_at TEXT NOT NULL
 );
@@ -414,6 +415,9 @@ class DeskDB:
             for col, col_def in task_migrations:
                 if col not in task_cols:
                     conn.execute(f"ALTER TABLE tasks ADD COLUMN {col} {col_def}")
+            comp_cols = {r["name"] for r in conn.execute("PRAGMA table_info(session_compactions)").fetchall()}
+            if "context_tokens_before" not in comp_cols:
+                conn.execute("ALTER TABLE session_compactions ADD COLUMN context_tokens_before INTEGER NOT NULL DEFAULT 0")
         finally:
             conn.close()
 
@@ -2309,9 +2313,10 @@ class DeskDB:
         *,
         model_id: str = "",
         digest: str,
+        context_tokens: int | None = None,
         max_bytes: int = 2048,
     ) -> dict[str, Any]:
-        """Record a <=2 KB compacted context checkpoint for `session_id`, resetting its lease cadence counter."""
+        """Record a <=2 KB compacted context checkpoint for `session_id`, resetting its lease & context counters."""
         sid = session_id.strip()
         if not sid:
             raise ValueError("session_id cannot be empty.")
@@ -2323,6 +2328,11 @@ class DeskDB:
             clean = raw[: max_bytes - 16].decode("utf-8", errors="ignore").rstrip() + "\n...[truncated]"
 
         leases_before = self.get_leases_since_last_compaction(sid)
+        ctx_before = (
+            max(0, int(context_tokens))
+            if context_tokens is not None
+            else self.get_context_tokens_since_last_compaction(sid)
+        )
         fam = normalize_model_family(model_id) if model_id else "unknown"
         cid = f"CMP-{uuid.uuid4().hex[:8]}"
         now = iso()
@@ -2336,17 +2346,18 @@ class DeskDB:
                     fam = srow["model_family"] or normalize_model_family(model_id)
             conn.execute(
                 """
-                INSERT INTO session_compactions (id, session_id, model_id, model_family, leases_before, digest, created_at)
-                VALUES (?, ?, ?, ?, ?, ?, ?)
+                INSERT INTO session_compactions (
+                    id, session_id, model_id, model_family, leases_before, context_tokens_before, digest, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
                 """,
-                (cid, sid, model_id, fam, leases_before, clean, now),
+                (cid, sid, model_id, fam, leases_before, ctx_before, clean, now),
             )
             conn.execute(
                 """
                 INSERT INTO notes (claim_id, lease_id, model_id, kind, content, created_at)
                 VALUES (NULL, NULL, ?, 'handoff', ?, ?)
                 """,
-                (model_id or sid, f"[COMPACT {sid} after {leases_before} leases]\n{clean}", now),
+                (model_id or sid, f"[COMPACT {sid} after {leases_before} leases, ~{ctx_before:,} tokens]\n{clean}", now),
             )
             rec = dict(conn.execute("SELECT * FROM session_compactions WHERE id = ?", (cid,)).fetchone())
         return rec

@@ -428,7 +428,7 @@ def test_session_lease_cap_and_calibrated_gemini_quota_pacing(tmp_path: Path) ->
     spec, _ = pick_fallback_provider(cfg_bal, db_bal, role="explorer", subkind="experiment", tier=1)
     assert spec == "claude:sonnet"
 
-    # 4. Harness2 learn_compaction_cadence tightens family when expiry spikes at depth 3
+    # 4. Harness2 learn_compaction_cadence tightens family when expiry spikes at depth 3 AND learns context-token cliff
     cfg_l, db_l = _make_desk(tmp_path / "learn")
     tl = db_l.create_task("author", "Synthetic depth test")
     with db_l.transaction() as conn:
@@ -436,19 +436,30 @@ def test_session_lease_cap_and_calibrated_gemini_quota_pacing(tmp_path: Path) ->
             sid = f"gpt-s{s_idx}"
             for d in range(1, 4):
                 st = "submitted" if d < 3 else "expired"
+                rid = f"R-{s_idx}-{d}"
                 conn.execute(
                     """
                     INSERT INTO leases (id, task_id, run_id, model_id, model_family, agent_harness, session_id,
                                         role, status, created_at, expires_at)
                     VALUES (?, ?, ?, 'gpt-5.4', 'gpt', 'codex', ?, 'author', ?, ?, '2026-12-28T23:00:00+00:00')
                     """,
-                    (f"L-{s_idx}-{d}", tl["id"], f"R-{s_idx}-{d}", sid, st, f"2026-12-28T10:0{s_idx}:0{d}+00:00"),
+                    (f"L-{s_idx}-{d}", tl["id"], rid, sid, st, f"2026-12-28T10:0{s_idx}:0{d}+00:00"),
+                )
+                # 30k per lease -> depth 3 hits 90k (80k-120k bucket) where expiry spikes
+                conn.execute(
+                    """
+                    INSERT INTO quota_ledger (provider, model_id, tokens_in, tokens_cached, tokens_out, run_id, task_id, role, tier, created_at)
+                    VALUES ('gpt', 'gpt-5.4', 28000, 14000, 2000, ?, ?, 'author', 1, ?)
+                    """,
+                    (rid, tl["id"], f"2026-12-28T10:0{s_idx}:0{d}+00:00"),
                 )
     learned = learn_compaction_cadence(cfg_l, db_l, apply=False, min_samples=4)
     assert learned["recommended_cadence"]["gpt"] == 2
     assert learned["reasons"]["gpt"] == "degradation_at_depth_3"
+    assert learned["recommended_max_context_tokens"]["gpt"] == 80_000
+    assert learned["context_reasons"]["gpt"] == "context_degradation_at_80000"
 
-    # 5. Automatic checkpoint boundary trigger persists learned cadence into config.toml
+    # 5. Automatic checkpoint boundary trigger persists learned cadence & context budget into config.toml
     from mathdesk.config import load_config
 
     db_l.update_controls(checkpoint_every_n_leases=1)
@@ -460,6 +471,7 @@ def test_session_lease_cap_and_calibrated_gemini_quota_pacing(tmp_path: Path) ->
     assert res_trig["routing_decision"]["cadence_tuned"]["gpt"] == 2
     reloaded = load_config(cfg_l.repo_path)
     assert reloaded.compact_cadence_by_family["gpt"] == 2
+    assert reloaded.max_context_tokens_by_family["gpt"] == 80_000
 
 
 def test_hook_context_resolves_run_id_without_env_vars(tmp_path: Path, monkeypatch) -> None:

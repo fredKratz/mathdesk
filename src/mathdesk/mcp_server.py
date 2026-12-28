@@ -682,11 +682,17 @@ def build_mcp_server(repo_root: Path | None = None) -> MCPServer:
 
     @mcp.tool()
     @_report_refusals
-    def submit_compaction(session_id: str, digest: str, model_id: str = "") -> dict[str, Any]:
+    def submit_compaction(
+        session_id: str,
+        digest: str,
+        model_id: str = "",
+        context_tokens: int | None = None,
+    ) -> dict[str, Any]:
         """Record a <=2 KB compacted context checkpoint for `session_id` (goal, verified facts, blockers, dead ends, next step).
 
-        Resets the session's compaction cadence counter and immediately unblocks `compact_required`."""
-        rec = db.record_compaction(session_id, model_id=model_id, digest=digest)
+        Pass `context_tokens` if known (else auto-estimated from quota_ledger) so Harness² learns optimal per-model context limits.
+        Resets the session's compaction cadence & context counters and immediately unblocks `compact_required`."""
+        rec = db.record_compaction(session_id, model_id=model_id, digest=digest, context_tokens=context_tokens)
         sync_all_views(cfg, db)
         return {"compacted": True, "unblocked": True, **rec}
 

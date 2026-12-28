@@ -1540,10 +1540,13 @@ def cmd_compact(
     session: str = typer.Argument(..., help="Session ID submitting its compacted context checkpoint."),
     digest: str = typer.Option(..., "--digest", help="<=2 KB summary of goal, verified facts, blockers, dead ends, next step."),
     model: str = typer.Option("", "--model", help="Model ID for attribution."),
+    context_tokens: Optional[int] = typer.Option(
+        None, "--context-tokens", help="Optional exact context window tokens before compaction (else auto-estimated)."
+    ),
     repo: Optional[Path] = typer.Option(None, "--repo"),
 ) -> None:
-    """Submit a compacted context digest to the desk, resetting the session's compaction cadence counter."""
+    """Submit a compacted context digest to the desk, resetting the session's compaction & context counters."""
     cfg, db = _ctx(repo)
-    rec = db.record_compaction(session, model_id=model, digest=digest)
+    rec = db.record_compaction(session, model_id=model, digest=digest, context_tokens=context_tokens)
     sync_all_views(cfg, db)
     typer.echo(json.dumps({"compacted": True, "unblocked": True, **rec}, indent=2))

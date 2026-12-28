@@ -1035,13 +1035,13 @@ def learn_compaction_cadence(
     apply: bool = False,
     min_samples: int = 4,
 ) -> dict[str, Any]:
-    """Harness² Reflect: learn optimal per-model-family compaction cadence from lease depth vs expiry/submit rates."""
+    """Harness² Reflect: learn optimal per-family compaction cadence & max context-token budget from live outcomes."""
     conn = db._connect()
     try:
         leases = [
             dict(r)
             for r in conn.execute(
-                "SELECT session_id, model_family, status, created_at FROM leases ORDER BY created_at ASC"
+                "SELECT run_id, session_id, model_family, status, created_at FROM leases ORDER BY created_at ASC"
             ).fetchall()
         ]
         compactions = [
@@ -1050,6 +1050,12 @@ def learn_compaction_cadence(
                 "SELECT session_id, created_at FROM session_compactions ORDER BY created_at ASC"
             ).fetchall()
         ]
+        run_tokens: dict[str, int] = {
+            r["run_id"]: int(r["toks"] or 0)
+            for r in conn.execute(
+                "SELECT run_id, SUM(tokens_in + tokens_out) AS toks FROM quota_ledger WHERE run_id != '' GROUP BY run_id"
+            ).fetchall()
+        }
     finally:
         conn.close()
 
@@ -1057,9 +1063,21 @@ def learn_compaction_cadence(
     for c in compactions:
         comp_by_sess.setdefault(c["session_id"], []).append(c["created_at"])
 
-    # Compute depth (1-based lease index since last compaction in that session) per family
+    # Context-token buckets: (bucket_floor, label)
+    ctx_edges = (0, 40_000, 80_000, 120_000, 160_000)
+
+    def _ctx_bucket(tokens: int) -> int:
+        chosen = 0
+        for edge in ctx_edges:
+            if tokens >= edge:
+                chosen = edge
+        return chosen
+
+    # Compute depth & cumulative context tokens since last compaction per family
     depth_stats: dict[str, dict[int, dict[str, int]]] = {}
+    ctx_stats: dict[str, dict[int, dict[str, int]]] = {}
     sess_counters: dict[tuple[str, str], int] = {}
+    sess_ctx_accum: dict[tuple[str, str], int] = {}
     sess_comp_idx: dict[str, int] = {}
 
     for l in leases:
@@ -1080,6 +1098,10 @@ def learn_compaction_cadence(
         depth = 1 if reset else (sess_counters.get(key, 0) + 1)
         sess_counters[key] = depth
 
+        toks = run_tokens.get(l.get("run_id") or "", 0)
+        cum_toks = toks if reset else (sess_ctx_accum.get(key, 0) + toks)
+        sess_ctx_accum[key] = cum_toks
+
         bucket = depth_stats.setdefault(fam, {}).setdefault(
             depth, {"total": 0, "submitted": 0, "expired": 0, "escalated": 0}
         )
@@ -1091,10 +1113,27 @@ def learn_compaction_cadence(
         elif st == "escalated":
             bucket["escalated"] += 1
 
+        if toks > 0:
+            bfloor = _ctx_bucket(cum_toks)
+            cb = ctx_stats.setdefault(fam, {}).setdefault(
+                bfloor, {"total": 0, "submitted": 0, "expired": 0, "escalated": 0}
+            )
+            cb["total"] += 1
+            if st == "submitted":
+                cb["submitted"] += 1
+            elif st == "expired":
+                cb["expired"] += 1
+            elif st == "escalated":
+                cb["escalated"] += 1
+
     families = list(dict.fromkeys([*(config.models or []), *depth_stats.keys(), "claude", "gemini", "gpt"]))
     current: dict[str, int] = {}
     recommended: dict[str, int] = {}
     reasons: dict[str, str] = {}
+    cur_ctx_map = dict(getattr(config, "max_context_tokens_by_family", None) or {"claude": 120_000, "gemini": 90_000, "gpt": 80_000})
+    current_ctx: dict[str, int] = {}
+    recommended_ctx: dict[str, int] = {}
+    ctx_reasons: dict[str, str] = {}
 
     for fam in families:
         cur = get_compact_cadence(config, db, fam)
@@ -1102,7 +1141,6 @@ def learn_compaction_cadence(
         rec = cur
         reason = "insufficient_samples"
         fstats = depth_stats.get(fam, {})
-        # Check for degradation spike (expired + escalated >= 35% at depth k >= 2 with >= min_samples)
         degraded_at = None
         for k in sorted(fstats):
             if k < 2:
@@ -1124,8 +1162,38 @@ def learn_compaction_cadence(
         recommended[fam] = rec
         reasons[fam] = reason
 
-    if apply and recommended != current:
+        # Context-size bucket learning
+        cur_c = int(cur_ctx_map.get(fam, 90_000))
+        current_ctx[fam] = cur_c
+        rec_c = cur_c
+        c_reason = "insufficient_samples"
+        fc = ctx_stats.get(fam, {})
+        ctx_degraded = None
+        for edge in sorted(fc):
+            if edge < 40_000:
+                continue
+            b = fc[edge]
+            if b["total"] >= min_samples and (b["expired"] + b["escalated"]) / b["total"] >= 0.35:
+                ctx_degraded = edge
+                break
+        if ctx_degraded is not None:
+            rec_c = max(40_000, ctx_degraded)
+            c_reason = f"context_degradation_at_{ctx_degraded}"
+        else:
+            cur_bucket = _ctx_bucket(cur_c)
+            if cur_bucket in fc and fc[cur_bucket]["total"] >= min_samples:
+                b = fc[cur_bucket]
+                if b["submitted"] / b["total"] >= 0.85:
+                    rec_c = min(240_000, cur_c + 20_000)
+                    c_reason = f"high_submit_rate_at_{cur_bucket}"
+                else:
+                    c_reason = "stable"
+        recommended_ctx[fam] = rec_c
+        ctx_reasons[fam] = c_reason
+
+    if apply and (recommended != current or recommended_ctx != current_ctx):
         config.compact_cadence_by_family = dict(recommended)
+        config.max_context_tokens_by_family = dict(recommended_ctx)
         try:
             config.save()
         except OSError:
@@ -1136,6 +1204,10 @@ def learn_compaction_cadence(
         "current_cadence": current,
         "recommended_cadence": recommended,
         "reasons": reasons,
+        "current_max_context_tokens": current_ctx,
+        "recommended_max_context_tokens": recommended_ctx,
+        "context_reasons": ctx_reasons,
         "depth_stats": {fam: {str(k): v for k, v in sorted(d.items())} for fam, d in depth_stats.items()},
+        "context_bucket_stats": {fam: {str(k): v for k, v in sorted(d.items())} for fam, d in ctx_stats.items()},
     }
 
