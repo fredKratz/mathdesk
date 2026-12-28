@@ -69,12 +69,20 @@ A **task** is a piece of work for one role, usually on a claim. Run `claim add` 
 
 `mathdesk task spawn <lease> <role> "<title>"` lets an agent queue a prerequisite for someone else.
 
-## Leases
+## Leases, routing, and compaction
 
-`mathdesk bootstrap` gives an agent one task and a lease on it. The response also includes the claim's logged failures, notes and active intents, and its part of the [ontology](#ontology).
+`mathdesk bootstrap` routes an agent to one task and grants a lease on it using the deterministic policy router (`cascade_v1` by default, or `claude_sticky_v2`). The response also includes the claim's logged failures, notes and active intents, and its part of the [ontology](#ontology).
 
-- **Which task you get:** the highest priority first, then the oldest. `--role` and `--claim` narrow the choice. A claim can have several open tasks, so use `--task <id>` when you want one in particular.
+- **Which task you get:** the router prioritizes `reviewer > policy_author > author (escalated) > author (tier 1) > explorer > proof_writer > strategist`, matching model families to roles and failing over automatically when preferred providers are busy or a task waits past `tier1_failover_grace_minutes` (default 5). `--role`, `--claim`, and `--task <id>` narrow the choice.
 - **Review backlog:** when three or more reviews are open and you are eligible for one, `bootstrap` offers only reviews unless you pass `--role` or `--task`.
+- **Context compaction (`compact_required`):** artificial 5h/7d quota lockouts are off by default (`quota_enforcement_enabled = false`) so agents keep working; token usage is still recorded automatically on submit, release, and escalate (inspect via `mathdesk routing-stats`). To prevent context rot and runaway token burn, `bootstrap` returns `status: "compact_required"` once a session hits either its per-family lease cadence (`compact_cadence_by_family`, default `{claude: 5, gemini: 4, gpt: 3}`) or its context token budget (`max_context_tokens_by_family`, default `{claude: 120000, gemini: 90000, gpt: 80000}`). The agent compacts its context and reports a short digest:
+
+```sh
+mathdesk compact --session author-1 --model claude-opus-5-5 --digest "..." --context-tokens 84000
+```
+
+  On checkpoint boundaries, the desk auto-tunes both per-family lease cadence and context-size caps from observed submit vs. expire outcomes.
+- **Token-hygienic Lean checks:** `mathdesk run-check <lean_file> --task-id <id>` runs Lean and truncates compiler output to the first 3 error blocks + goal state, tracking repeated normalized error hashes (`same_error_cap`).
 - **Expiry:** a lease lasts 30 minutes. `mathdesk heartbeat <lease>` renews it and returns the claim's notes; `--since <note id>` limits them to newer ones. If the lease expires, the task goes back in the queue. A heartbeat reply of `"stop": true` means you no longer hold the lease.
 - **Handing back:** `mathdesk release <lease> --handoff "..."` reopens the task with a note for the next agent.
 - **One at a time:** a session can hold one working lease, and a claim can have one active author. Give each parallel agent its own `--session` ID.
@@ -129,7 +137,7 @@ mathdesk ontology revise G1 --by strategist-1 --lesson "..."   # its proposer, u
 mathdesk ontology approve G1 --by you  # or use the Ontology tab
 ```
 
-`scan` reads `.olean` files, so compile first. The first scan can take minutes. Later ones read only the changed files and the claims that import them, and give the same result as a full scan. If a setting, the Lean version or an outside dependency changed, everything is read again. Claims it cannot read, and theorems it cannot find, are reported as unknown, never as free of gaps. Claims with no Lean proof are marked as such: assumptions in a written argument are not tracked. After a proof passes Gate 1, `submit` reminds the agent to run a scan. Settings in `.mathdesk/config.toml`:
+`scan` reads `.olean` files, so compile first. The first scan can take minutes. Later ones read only the changed files and the claims that import them, and give the same result as a full scan. Incremental scans also run automatically in the background whenever a claim passes Gate 1 or Gate 2 (coalesced via `.mathdesk/ontology/scan.lock`). Colliding Lean module declarations are skipped with a warning rather than aborting the scan. If a setting, the Lean version or an outside dependency changed, everything is read again. Claims it cannot read, and theorems it cannot find, are reported as unknown, never as free of gaps. Claims with no Lean proof are marked as such: assumptions in a written argument are not tracked. Settings in `.mathdesk/config.toml`:
 
 | Setting | Meaning |
 | --- | --- |
@@ -217,14 +225,14 @@ mathdesk council propose --model claude-opus-5-5 --session strategist-1 --title 
   --tasks-json '[{"role": "author", "title": "Prove C01a", "claim_id": "C01a"}]'
 ```
 
-`--claim` must name an existing claim or one the proposal creates. Each proposal also queues a critique by another agent. The proposed claims and tasks are not created until someone approves it:
+`--claim` must name an existing claim or one the proposal creates. Each proposal also queues a critique by another agent. By default (`auto_approve_strategies = true` in `.mathdesk/config.toml`), proposals are auto-approved so strategists do not stall waiting on human clicks. If you set `auto_approve_strategies = false`, proposed claims and tasks wait until someone approves them:
 
 ```sh
 mathdesk council approve SP-1234abcd --session critic-1   # an agent
 mathdesk council approve SP-1234abcd                      # you, or use the dashboard
 ```
 
-Any registered agent can approve, except the session that made the proposal. A proposal you rejected can only be approved by you. The desk records who approved it.
+Any registered agent can approve (including the proposer when autonomous approval is enabled). A proposal you rejected can only be approved by you. The desk records who approved it.
 
 ## Obsidian vault
 
@@ -239,7 +247,7 @@ An author cannot submit while the claim note still says `_Pending proof._`. `--s
 
 ## Dashboard
 
-`mathdesk serve --port 8788` shows claims, active agents, the task queue, reviews, failures and the council. The Ontology tab shows both levels and exactly what an agent on each claim receives. You can also approve proposals and lessons, and sign off claims there. It listens on `127.0.0.1` only and has no login, so anything running on your machine can use it.
+`mathdesk serve --port 8788` shows claims, active agents, live swarm controls (concurrency cap, non-blocking strategy audit checkpoints, pause toggle, collapsible Anti-Meandering & Drift Watchdog), the task queue, reviews, failures, and the council. The interactive Proof DAG supports large proofs with 1:1 pixel scaling, multi-column track wrapping, 2-finger pan, pinch/`⌘`+wheel zoom-to-cursor, search, status filter pills, `Focus ±1`, and Center on Selected (`◎`). The Ontology tab shows both levels and exactly what an agent on each claim receives. You can also approve proposals and lessons, and sign off claims there. It listens on `127.0.0.1` only and has no login, so anything running on your machine can use it.
 
 ## Hooks
 
@@ -248,7 +256,7 @@ An author cannot submit while the claim note still says `_Pending proof._`. `--s
 - **Agent hooks** block merging PRs, force-pushing, pushing to `main`, signing off, approving strategy without a `--session`, deciding on lessons, and editing the generated notes. They match on the text of a command, so a command that only mentions a blocked one is blocked too. They guard against mistakes and are not a security boundary.
 - **Git hooks** block commits and pushes on `main`, and commits that mix proofs with CI policy.
 
-Set `MATHDESK_LEASE_ID` and `MATHDESK_RUN_ID` in the agent's environment to the IDs from `bootstrap`. Without them, the hooks cannot apply lease rules, such as reviewers not editing the repo, or link tool use to a run. Reviews then report `no_tool_telemetry`.
+Set `MATHDESK_LEASE_ID` and `MATHDESK_RUN_ID` in the agent's environment to the IDs from `bootstrap` when possible. If they are unset, the hooks automatically resolve the active `(run_id, lease_id)` from the hook's `session_id`, worktree `cwd`, claim path, git branch, or sole active lease so tool telemetry is still linked to the run instead of falling into `unassigned.jsonl`.
 
 ## MCP
 
@@ -265,6 +273,8 @@ Agents can use MCP tools in place of the CLI. `init` writes this to `.mcp.json`:
 | CLI | MCP tool |
 | --- | --- |
 | `register`, `bootstrap`, `heartbeat` | `register_agent`, `bootstrap`, `heartbeat` |
+| `compact`, `run-check`, `routing-stats` | `submit_compaction`, `run_check`, `routing_stats` |
+| `propose`, `quota` | `propose_followup`, `record_quota`, `escalate_task` |
 | `intent`, `intents`, `fail` | `broadcast_intent`, `list_intents`, `log_failure` |
 | `submit` | `submit_author_outcome` |
 | `submit-blind`, `submit-verdict` | `submit_blind_reconstruction`, `submit_review_verdict` |
