@@ -54,6 +54,9 @@ class ProjectConfig(BaseModel):
     sticky_cache_affinity: bool = True
     tier1_failover_grace_minutes: int = 5
     max_leases_per_session: int = 4
+    compact_cadence_by_family: dict[str, int] = Field(
+        default_factory=lambda: {"claude": 5, "gemini": 4, "gpt": 3}
+    )
     lease_ttl_minutes: int = 30
     dashboard_port: int = 8787
     harness_version: str = "v0.1.0"

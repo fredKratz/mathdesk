@@ -364,33 +364,42 @@ def test_tier1_failover_when_preferred_providers_capped_or_starved(tmp_path: Pat
 
 
 def test_session_lease_cap_and_calibrated_gemini_quota_pacing(tmp_path: Path) -> None:
-    from mathdesk.learning.router import pick_fallback_provider
+    from mathdesk.learning.router import learn_compaction_cadence, pick_fallback_provider
 
     cfg, db = _make_desk(tmp_path, max_leases_per_session=2)
-    # Verify tightened default 5h cap for Gemini (150k)
+    # Verify tightened default 5h cap for Gemini (150k) and per-family cadence defaults
     assert cfg.quota_5h_tokens["gemini"] == 150_000
+    assert cfg.compact_cadence_by_family == {"claude": 5, "gemini": 4, "gpt": 3}
 
-    # 1. Single session can take at most max_leases_per_session=2 leases before forced context reset
-    for i in range(3):
+    # 1. Single session hits compact_required after cadence=2, then submit_compaction unblocks immediately
+    for i in range(4):
         db.create_task("explorer", f"Explore item {i}", subkind="experiment")
 
     r1 = route_next_task(cfg, db, model_id="gemini-neon", agent_harness="gemini-cli", session_id="marathon-1")
     assert r1["assigned"] is True
-    assert r1["routing_decision"]["session_leases_remaining"] == 1
+    assert r1["routing_decision"]["leases_until_compaction"] == 1
     db.release_lease(r1["lease"]["id"], "Finished first exploration step cleanly")
 
     r2 = route_next_task(cfg, db, model_id="gemini-neon", agent_harness="gemini-cli", session_id="marathon-1")
     assert r2["assigned"] is True
-    assert r2["routing_decision"]["session_leases_remaining"] == 0
+    assert r2["routing_decision"]["leases_until_compaction"] == 0
     db.release_lease(r2["lease"]["id"], "Finished second exploration step cleanly")
 
     r3 = route_next_task(cfg, db, model_id="gemini-neon", agent_harness="gemini-cli", session_id="marathon-1")
     assert r3["assigned"] is False
-    assert r3["status"] == "reset_session"
+    assert r3["status"] == "compact_required"
+    assert r3["compact_cadence"] == 2
 
-    # A fresh session ID leases immediately
-    r_fresh = route_next_task(cfg, db, model_id="gemini-neon", agent_harness="gemini-cli", session_id="fresh-2")
-    assert r_fresh["assigned"] is True
+    # Submitting a compacted digest resets the counter and immediately unblocks the SAME session
+    cmp = db.record_compaction(
+        "marathon-1",
+        model_id="gemini-neon",
+        digest="Goal: close E41. Verified: base case. Next: test pocket3.",
+    )
+    assert cmp["leases_before"] == 2
+    r3_unblocked = route_next_task(cfg, db, model_id="gemini-neon", agent_harness="gemini-cli", session_id="marathon-1")
+    assert r3_unblocked["assigned"] is True
+    db.release_lease(r3_unblocked["lease"]["id"], "Done after compaction cleanly")
 
     # 2. Gemini at 125k (> 80% of 150k default) hits soft cap and hands off to Claude
     db.record_quota_usage("gemini", model_id="gemini-neon", tokens_in=125_000, tokens_out=0)
@@ -404,6 +413,26 @@ def test_session_lease_cap_and_calibrated_gemini_quota_pacing(tmp_path: Path) ->
     db_bal.record_quota_usage("gemini", model_id="gemini-neon", tokens_in=80_000, tokens_out=0)  # ~47% left
     spec, _ = pick_fallback_provider(cfg_bal, db_bal, role="explorer", subkind="experiment", tier=1)
     assert spec == "claude:sonnet"
+
+    # 4. Harness2 learn_compaction_cadence tightens family when expiry spikes at depth 3
+    cfg_l, db_l = _make_desk(tmp_path / "learn")
+    tl = db_l.create_task("author", "Synthetic depth test")
+    with db_l.transaction() as conn:
+        for s_idx in range(4):
+            sid = f"gpt-s{s_idx}"
+            for d in range(1, 4):
+                st = "submitted" if d < 3 else "expired"
+                conn.execute(
+                    """
+                    INSERT INTO leases (id, task_id, run_id, model_id, model_family, agent_harness, session_id,
+                                        role, status, created_at, expires_at)
+                    VALUES (?, ?, ?, 'gpt-5.4', 'gpt', 'codex', ?, 'author', ?, ?, '2026-12-28T23:00:00+00:00')
+                    """,
+                    (f"L-{s_idx}-{d}", tl["id"], f"R-{s_idx}-{d}", sid, st, f"2026-12-28T10:0{s_idx}:0{d}+00:00"),
+                )
+    learned = learn_compaction_cadence(cfg_l, db_l, apply=False, min_samples=4)
+    assert learned["recommended_cadence"]["gpt"] == 2
+    assert learned["reasons"]["gpt"] == "degradation_at_depth_3"
 
 
 def test_hook_context_resolves_run_id_without_env_vars(tmp_path: Path, monkeypatch) -> None:

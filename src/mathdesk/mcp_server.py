@@ -677,7 +677,17 @@ def build_mcp_server(repo_root: Path | None = None) -> MCPServer:
     @mcp.tool()
     @_report_refusals
     def routing_stats() -> dict[str, Any]:
-        """Return live routing efficiency metrics: routed vs unrouted lease submit rates, tiering, cache stickiness, and quota headroom."""
+        """Return live routing efficiency metrics: routed vs unrouted lease submit rates, tiering, compaction cadence, and quota headroom."""
         return compute_routing_stats(cfg, db)
+
+    @mcp.tool()
+    @_report_refusals
+    def submit_compaction(session_id: str, digest: str, model_id: str = "") -> dict[str, Any]:
+        """Record a <=2 KB compacted context checkpoint for `session_id` (goal, verified facts, blockers, dead ends, next step).
+
+        Resets the session's compaction cadence counter and immediately unblocks `compact_required`."""
+        rec = db.record_compaction(session_id, model_id=model_id, digest=digest)
+        sync_all_views(cfg, db)
+        return {"compacted": True, "unblocked": True, **rec}
 
     return mcp

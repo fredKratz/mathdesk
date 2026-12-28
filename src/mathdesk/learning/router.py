@@ -564,38 +564,33 @@ def route_next_task(
     family = normalize_model_family(model_id)
     headroom = _provider_headroom(config, db, family)
 
-    # Role isolation & anti-marathon session lease cap
+    # Role isolation & per-family compaction cadence gate
     sess = None
-    session_leases = 0
     conn = db._connect()
     try:
         srow = conn.execute("SELECT pinned_role FROM agent_sessions WHERE session_id = ?", (session_id,)).fetchone()
         sess = dict(srow) if srow else None
-        if config.routing_enabled and int(getattr(config, "max_leases_per_session", 0)) > 0:
-            session_leases = int(
-                conn.execute(
-                    "SELECT COUNT(*) FROM leases WHERE session_id = ? AND created_at >= datetime('now', '-6 hours')",
-                    (session_id,),
-                ).fetchone()[0]
-            )
     finally:
         conn.close()
     if sess and sess["pinned_role"] == Role.STRATEGIST and preferred_role and preferred_role != Role.STRATEGIST:
         raise IndependenceError(
             f"Role isolation: strategist session '{session_id}' cannot lease '{preferred_role}' work."
         )
-    max_per_sess = int(getattr(config, "max_leases_per_session", 0))
-    if config.routing_enabled and max_per_sess > 0 and session_leases >= max_per_sess:
+    cadence = get_compact_cadence(config, db, family)
+    session_leases = db.get_leases_since_last_compaction(session_id, window_hours=6) if (config.routing_enabled and cadence > 0) else 0
+    if config.routing_enabled and cadence > 0 and session_leases >= cadence:
         return {
             "assigned": False,
-            "status": "reset_session",
+            "status": "compact_required",
             "reason": (
-                f"Session '{session_id}' reached max_leases_per_session ({session_leases}/{max_per_sess}) in the last 6h. "
-                "Start a fresh conversation/subagent with a new --session ID to prevent marathon context-window burn."
+                f"Session '{session_id}' ({family}) reached its compaction cadence ({session_leases}/{cadence} leases since last compaction). "
+                "Distill your working state into <=2 KB (goal, verified facts, open blockers, dead ends, next step), "
+                "call `submit_compaction` (or `mathdesk compact`), and run `/compact` or hand off to a fresh subagent to immediately unblock."
             ),
             "session_id": session_id,
-            "session_leases": session_leases,
-            "max_leases_per_session": max_per_sess,
+            "model_family": family,
+            "leases_since_compaction": session_leases,
+            "compact_cadence": cadence,
             "quota_headroom": headroom,
         }
 
@@ -751,7 +746,7 @@ def route_next_task(
                 "cache_sticky": sticky_hit,
                 "headroom_pct": headroom["headroom_pct"],
                 "failover_reason": failover_reason,
-                "session_leases_remaining": max(0, max_per_sess - (session_leases + 1)) if max_per_sess > 0 else None,
+                "leases_until_compaction": max(0, cadence - (session_leases + 1)) if cadence > 0 else None,
             },
             **res,
         }
@@ -984,5 +979,132 @@ def compute_routing_stats(config: ProjectConfig, db: DeskDB) -> dict[str, Any]:
             "verified_claims": verified_claims,
             "verified_claims_per_submitted_lease": round(verified_claims / total_submitted, 3) if total_submitted else 0.0,
         },
+        "compaction": learn_compaction_cadence(config, db, apply=False),
+    }
+
+
+def get_compact_cadence(config: ProjectConfig, db: DeskDB | None, family: str) -> int:
+    """Resolve the active compaction cadence (leases before `compact_required`) for `family`."""
+    fam = normalize_model_family(family)
+    per_fam = getattr(config, "compact_cadence_by_family", None) or {}
+    fallback = int(getattr(config, "max_leases_per_session", 4))
+    if fallback <= 0:
+        return 0
+    base = int(per_fam.get(fam, fallback))
+    # If caller explicitly lowered max_leases_per_session below default 4, respect the tighter ceiling
+    if fallback < 4:
+        return min(base, fallback)
+    return base
+
+
+def learn_compaction_cadence(
+    config: ProjectConfig,
+    db: DeskDB,
+    *,
+    apply: bool = False,
+    min_samples: int = 4,
+) -> dict[str, Any]:
+    """Harness² Reflect: learn optimal per-model-family compaction cadence from lease depth vs expiry/submit rates."""
+    conn = db._connect()
+    try:
+        leases = [
+            dict(r)
+            for r in conn.execute(
+                "SELECT session_id, model_family, status, created_at FROM leases ORDER BY created_at ASC"
+            ).fetchall()
+        ]
+        compactions = [
+            dict(r)
+            for r in conn.execute(
+                "SELECT session_id, created_at FROM session_compactions ORDER BY created_at ASC"
+            ).fetchall()
+        ]
+    finally:
+        conn.close()
+
+    comp_by_sess: dict[str, list[str]] = {}
+    for c in compactions:
+        comp_by_sess.setdefault(c["session_id"], []).append(c["created_at"])
+
+    # Compute depth (1-based lease index since last compaction in that session) per family
+    depth_stats: dict[str, dict[int, dict[str, int]]] = {}
+    sess_counters: dict[tuple[str, str], int] = {}
+    sess_comp_idx: dict[str, int] = {}
+
+    for l in leases:
+        sid = l.get("session_id") or ""
+        fam = l.get("model_family") or "unknown"
+        ts = l.get("created_at") or ""
+        st = l.get("status") or ""
+        if st not in ("submitted", "expired", "escalated", "released"):
+            continue
+        c_list = comp_by_sess.get(sid, [])
+        ci = sess_comp_idx.get(sid, 0)
+        reset = False
+        while ci < len(c_list) and c_list[ci] <= ts:
+            ci += 1
+            reset = True
+        sess_comp_idx[sid] = ci
+        key = (fam, sid)
+        depth = 1 if reset else (sess_counters.get(key, 0) + 1)
+        sess_counters[key] = depth
+
+        bucket = depth_stats.setdefault(fam, {}).setdefault(
+            depth, {"total": 0, "submitted": 0, "expired": 0, "escalated": 0}
+        )
+        bucket["total"] += 1
+        if st == "submitted":
+            bucket["submitted"] += 1
+        elif st == "expired":
+            bucket["expired"] += 1
+        elif st == "escalated":
+            bucket["escalated"] += 1
+
+    families = list(dict.fromkeys([*(config.models or []), *depth_stats.keys(), "claude", "gemini", "gpt"]))
+    current: dict[str, int] = {}
+    recommended: dict[str, int] = {}
+    reasons: dict[str, str] = {}
+
+    for fam in families:
+        cur = get_compact_cadence(config, db, fam)
+        current[fam] = cur
+        rec = cur
+        reason = "insufficient_samples"
+        fstats = depth_stats.get(fam, {})
+        # Check for degradation spike (expired + escalated >= 35% at depth k >= 2 with >= min_samples)
+        degraded_at = None
+        for k in sorted(fstats):
+            if k < 2:
+                continue
+            b = fstats[k]
+            if b["total"] >= min_samples and (b["expired"] + b["escalated"]) / b["total"] >= 0.35:
+                degraded_at = k
+                break
+        if degraded_at is not None:
+            rec = max(2, degraded_at - 1)
+            reason = f"degradation_at_depth_{degraded_at}"
+        elif cur in fstats and fstats[cur]["total"] >= min_samples:
+            b = fstats[cur]
+            if b["submitted"] / b["total"] >= 0.85:
+                rec = min(8, cur + 1)
+                reason = f"high_submit_rate_at_depth_{cur}"
+            else:
+                reason = "stable"
+        recommended[fam] = rec
+        reasons[fam] = reason
+
+    if apply and recommended != current:
+        config.compact_cadence_by_family = dict(recommended)
+        try:
+            config.save()
+        except OSError:
+            pass
+
+    return {
+        "total_compactions": len(compactions),
+        "current_cadence": current,
+        "recommended_cadence": recommended,
+        "reasons": reasons,
+        "depth_stats": {fam: {str(k): v for k, v in sorted(d.items())} for fam, d in depth_stats.items()},
     }
 

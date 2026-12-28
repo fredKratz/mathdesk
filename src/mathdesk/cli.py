@@ -1521,10 +1521,29 @@ def cmd_quota(
 
 @app.command("routing-stats")
 def cmd_routing_stats(
+    apply_learned_cadence: bool = typer.Option(
+        False, "--apply-cadence", help="Persist Harness² learned per-family compaction cadence into config.toml."
+    ),
     repo: Optional[Path] = typer.Option(None, "--repo"),
 ) -> None:
-    """Report live routing efficiency: routed vs unrouted lease submit rates, tiering, cache stickiness, and quota."""
-    from mathdesk.learning.router import compute_routing_stats
+    """Report live routing efficiency: routed vs unrouted lease submit rates, tiering, cache stickiness, compaction, and quota."""
+    from mathdesk.learning.router import compute_routing_stats, learn_compaction_cadence
 
     cfg, db = _ctx(repo)
+    if apply_learned_cadence:
+        learn_compaction_cadence(cfg, db, apply=True)
     typer.echo(json.dumps(compute_routing_stats(cfg, db), indent=2))
+
+
+@app.command("compact")
+def cmd_compact(
+    session: str = typer.Argument(..., help="Session ID submitting its compacted context checkpoint."),
+    digest: str = typer.Option(..., "--digest", help="<=2 KB summary of goal, verified facts, blockers, dead ends, next step."),
+    model: str = typer.Option("", "--model", help="Model ID for attribution."),
+    repo: Optional[Path] = typer.Option(None, "--repo"),
+) -> None:
+    """Submit a compacted context digest to the desk, resetting the session's compaction cadence counter."""
+    cfg, db = _ctx(repo)
+    rec = db.record_compaction(session, model_id=model, digest=digest)
+    sync_all_views(cfg, db)
+    typer.echo(json.dumps({"compacted": True, "unblocked": True, **rec}, indent=2))

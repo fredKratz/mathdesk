@@ -228,6 +228,17 @@ CREATE TABLE IF NOT EXISTS strategy_proposals (
     approved_at TEXT NOT NULL DEFAULT ''
 );
 
+CREATE TABLE IF NOT EXISTS session_compactions (
+    id TEXT PRIMARY KEY,
+    session_id TEXT NOT NULL,
+    model_id TEXT NOT NULL DEFAULT '',
+    model_family TEXT NOT NULL DEFAULT '',
+    leases_before INTEGER NOT NULL DEFAULT 0,
+    digest TEXT NOT NULL,
+    created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_compactions_session_ts ON session_compactions(session_id, created_at);
+
 CREATE TABLE IF NOT EXISTS agent_sessions (
     session_id TEXT PRIMARY KEY,
     model_id TEXT NOT NULL,
@@ -2232,6 +2243,88 @@ class DeskDB:
                 ).fetchall()
             else:
                 rows = conn.execute("SELECT * FROM followup_proposals ORDER BY created_at ASC").fetchall()
+            return [dict(r) for r in rows]
+        finally:
+            conn.close()
+
+    def get_leases_since_last_compaction(self, session_id: str, *, window_hours: int = 6) -> int:
+        """Count leases taken by `session_id` since its latest compaction (or within `window_hours`)."""
+        conn = self._connect()
+        try:
+            last = conn.execute(
+                "SELECT created_at FROM session_compactions WHERE session_id = ? ORDER BY created_at DESC LIMIT 1",
+                (session_id,),
+            ).fetchone()
+            if last and last["created_at"]:
+                return int(
+                    conn.execute(
+                        "SELECT COUNT(*) FROM leases WHERE session_id = ? AND created_at > ?",
+                        (session_id, last["created_at"]),
+                    ).fetchone()[0]
+                )
+            return int(
+                conn.execute(
+                    f"SELECT COUNT(*) FROM leases WHERE session_id = ? AND created_at >= datetime('now', '-{int(window_hours)} hours')",
+                    (session_id,),
+                ).fetchone()[0]
+            )
+        finally:
+            conn.close()
+
+    def record_compaction(
+        self,
+        session_id: str,
+        *,
+        model_id: str = "",
+        digest: str,
+        max_bytes: int = 2048,
+    ) -> dict[str, Any]:
+        """Record a <=2 KB compacted context checkpoint for `session_id`, resetting its lease cadence counter."""
+        sid = session_id.strip()
+        if not sid:
+            raise ValueError("session_id cannot be empty.")
+        clean = (digest or "").strip()
+        if len(clean) < 10:
+            raise ValueError("Compaction digest must summarize active state (>= 10 chars).")
+        raw = clean.encode("utf-8")
+        if len(raw) > max_bytes:
+            clean = raw[: max_bytes - 16].decode("utf-8", errors="ignore").rstrip() + "\n...[truncated]"
+
+        leases_before = self.get_leases_since_last_compaction(sid)
+        fam = normalize_model_family(model_id) if model_id else "unknown"
+        cid = f"CMP-{uuid.uuid4().hex[:8]}"
+        now = iso()
+        with self.transaction() as conn:
+            if not model_id:
+                srow = conn.execute(
+                    "SELECT model_id, model_family FROM agent_sessions WHERE session_id = ?", (sid,)
+                ).fetchone()
+                if srow:
+                    model_id = srow["model_id"] or ""
+                    fam = srow["model_family"] or normalize_model_family(model_id)
+            conn.execute(
+                """
+                INSERT INTO session_compactions (id, session_id, model_id, model_family, leases_before, digest, created_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?)
+                """,
+                (cid, sid, model_id, fam, leases_before, clean, now),
+            )
+            conn.execute(
+                """
+                INSERT INTO notes (claim_id, lease_id, model_id, kind, content, created_at)
+                VALUES (NULL, NULL, ?, 'handoff', ?, ?)
+                """,
+                (model_id or sid, f"[COMPACT {sid} after {leases_before} leases]\n{clean}", now),
+            )
+            rec = dict(conn.execute("SELECT * FROM session_compactions WHERE id = ?", (cid,)).fetchone())
+        return rec
+
+    def list_compactions(self, limit: int = 30) -> list[dict[str, Any]]:
+        conn = self._connect()
+        try:
+            rows = conn.execute(
+                "SELECT * FROM session_compactions ORDER BY created_at DESC LIMIT ?", (int(limit),)
+            ).fetchall()
             return [dict(r) for r in rows]
         finally:
             conn.close()
