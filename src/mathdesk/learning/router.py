@@ -719,6 +719,18 @@ def route_next_task(
             )
         res["task"]["last_model_family"] = family
 
+        # Auto-tune per-family compaction cadence on checkpoint boundaries (or every 10 leases)
+        cadence_tuned = None
+        if config.routing_enabled:
+            ctrl = db.get_controls()
+            step = int(ctrl.get("checkpoint_every_n_leases") or 0)
+            tune_every = step if step > 0 else 10
+            total_l = int(ctrl.get("total_leases") or 0)
+            if total_l > 0 and total_l % tune_every == 0:
+                learned = learn_compaction_cadence(config, db, apply=True)
+                if learned["recommended_cadence"] != learned["current_cadence"]:
+                    cadence_tuned = learned["recommended_cadence"]
+
         caps = get_caps_for_task(role, subkind)
         append_router_decision(
             config.traces_dir,
@@ -747,6 +759,7 @@ def route_next_task(
                 "headroom_pct": headroom["headroom_pct"],
                 "failover_reason": failover_reason,
                 "leases_until_compaction": max(0, cadence - (session_leases + 1)) if cadence > 0 else None,
+                **({"cadence_tuned": cadence_tuned} if cadence_tuned else {}),
             },
             **res,
         }

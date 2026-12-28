@@ -102,6 +102,7 @@ class ProjectConfig(BaseModel):
     def to_toml(self) -> str:
         lean_list = ", ".join(f'"{f}"' for f in self.lean_files)
         models_list = ", ".join(f'"{m}"' for m in self.models)
+        cadence_inline = ", ".join(f'{k} = {int(v)}' for k, v in self.compact_cadence_by_family.items())
         return (
             f'project_name = "{self.project_name}"\n'
             f'project_slug = "{self.project_slug}"\n'
@@ -132,6 +133,7 @@ class ProjectConfig(BaseModel):
             f"sticky_cache_affinity = {'true' if self.sticky_cache_affinity else 'false'}\n"
             f"tier1_failover_grace_minutes = {self.tier1_failover_grace_minutes}\n"
             f"max_leases_per_session = {self.max_leases_per_session}\n"
+            f"compact_cadence_by_family = {{ {cadence_inline} }}\n"
             f"lease_ttl_minutes = {self.lease_ttl_minutes}\n"
             f"dashboard_port = {self.dashboard_port}\n"
             f'harness_version = "{self.harness_version}"\n'

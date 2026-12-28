@@ -434,6 +434,19 @@ def test_session_lease_cap_and_calibrated_gemini_quota_pacing(tmp_path: Path) ->
     assert learned["recommended_cadence"]["gpt"] == 2
     assert learned["reasons"]["gpt"] == "degradation_at_depth_3"
 
+    # 5. Automatic checkpoint boundary trigger persists learned cadence into config.toml
+    from mathdesk.config import load_config
+
+    db_l.update_controls(checkpoint_every_n_leases=1)
+    t_trig = db_l.create_task("explorer", "Trigger checkpoint cadence tuning", subkind="experiment")
+    res_trig = route_next_task(
+        cfg_l, db_l, model_id="claude-sonnet-4", agent_harness="claude-code", session_id="cl-trig", preferred_role="explorer"
+    )
+    assert res_trig["assigned"] is True and res_trig["task"]["id"] == t_trig["id"]
+    assert res_trig["routing_decision"]["cadence_tuned"]["gpt"] == 2
+    reloaded = load_config(cfg_l.repo_path)
+    assert reloaded.compact_cadence_by_family["gpt"] == 2
+
 
 def test_hook_context_resolves_run_id_without_env_vars(tmp_path: Path, monkeypatch) -> None:
     from typer.testing import CliRunner

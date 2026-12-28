@@ -266,12 +266,18 @@ def reflect_to_persistent_harness(
             conn.execute("UPDATE harness2_steps SET status = 'persisted' WHERE id = ?", (r["id"],))
             promoted.append({"id": r["id"], "claim_id": r["claim_id"], "component": r["component"]})
 
+    # Auto-tune per-family compaction cadence alongside Harness² Reflect
+    from mathdesk.learning.router import learn_compaction_cadence
+
+    compaction_tuned = learn_compaction_cadence(config, db, apply=True)
+
     # Gate with living ASSERT evals so persistent harness never weakens invariants
     eval_res = run_eval_suite(config, db, tier="harness2-reflect")
     sync_all_views(config, db)
     return {
         "promoted_count": len(promoted),
         "promoted": promoted,
+        "compaction_cadence": compaction_tuned["recommended_cadence"],
         "eval_passed": eval_res["returncode"] == 0,
         "eval_summary": f"{eval_res['passed']}/{eval_res['total']}",
     }
