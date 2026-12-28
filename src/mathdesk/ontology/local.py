@@ -3,10 +3,13 @@
 from __future__ import annotations
 
 import csv
+import fcntl
 import glob
 import json
 import subprocess
+import sys
 from collections import defaultdict
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
 
@@ -27,6 +30,68 @@ def _scan_file(cfg: ProjectConfig) -> Path:
 def _read_file(cfg: ProjectConfig) -> Path:
     """What the reader returned last time, so that the next scan only reads what changed."""
     return cfg.mathdesk_dir / "ontology" / "read.json"
+
+
+def _lock_file(cfg: ProjectConfig) -> Path:
+    return cfg.mathdesk_dir / "ontology" / "scan.lock"
+
+
+@contextmanager
+def _scan_lock(cfg: ProjectConfig, *, blocking: bool = True):
+    lf = _lock_file(cfg)
+    lf.parent.mkdir(parents=True, exist_ok=True)
+    fd = lf.open("a+", encoding="utf-8")
+    flags = fcntl.LOCK_EX if blocking else (fcntl.LOCK_EX | fcntl.LOCK_NB)
+    try:
+        fcntl.flock(fd.fileno(), flags)
+        yield True
+    except BlockingIOError:
+        yield False
+    finally:
+        try:
+            fcntl.flock(fd.fileno(), fcntl.LOCK_UN)
+        except OSError:
+            pass
+        fd.close()
+
+
+def refresh_incremental_async(
+    cfg: ProjectConfig,
+    db: DeskDB | None = None,
+    *,
+    sync: bool = False,
+) -> dict[str, Any]:
+    """Trigger an incremental (`full=False`) ontology scan after a Gate 1 or Gate 2 pass.
+
+    Non-blocking by default (spawns a detached `mathdesk ontology scan` subprocess so short-lived CLI
+    submits never lose the refresh and never stall waiting for Lean compiles). Uses `scan.lock` to
+    coalesce concurrent refreshes safely.
+    """
+    if not cfg.ontology_lean_path:
+        return {"triggered": False, "reason": "ontology_lean_path_unset"}
+    if sync:
+        if db is None:
+            db = DeskDB(cfg.db_path)
+        try:
+            res = scan(cfg, db, full=False)
+            return {"triggered": True, "mode": "sync", "read": res.get("read", [])}
+        except Exception as exc:
+            return {"triggered": False, "mode": "sync", "error": str(exc)}
+    # Quick non-blocking lock probe: skip spawning if another scan is already running
+    with _scan_lock(cfg, blocking=False) as acquired:
+        if not acquired:
+            return {"triggered": False, "reason": "scan_already_in_progress"}
+    try:
+        subprocess.Popen(
+            [sys.executable, "-m", "mathdesk.cli", "ontology", "scan", "--repo", str(cfg.repo_path)],
+            cwd=cfg.repo_path,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            start_new_session=True,
+        )
+        return {"triggered": True, "mode": "background_incremental"}
+    except OSError as exc:
+        return {"triggered": False, "error": str(exc)}
 
 
 def load_scan(cfg: ProjectConfig) -> dict[str, Any] | None:
@@ -67,6 +132,11 @@ def _last_read(cfg: ProjectConfig) -> dict[str, Any] | None:
 def scan(cfg: ProjectConfig, db: DeskDB, *, full: bool = False, timeout: int = 1800) -> dict[str, Any]:
     """Read the compiled claims that changed since the last scan, or all of them with `full`, and save what the
     Lean shows. Reading runs none of the claims' code."""
+    with _scan_lock(cfg, blocking=True):
+        return _scan_unlocked(cfg, db, full=full, timeout=timeout)
+
+
+def _scan_unlocked(cfg: ProjectConfig, db: DeskDB, *, full: bool = False, timeout: int = 1800) -> dict[str, Any]:
     if cfg.ontology_build:
         res = subprocess.run(
             cfg.ontology_build, shell=True, cwd=cfg.repo_path, capture_output=True, text=True, timeout=timeout, check=False

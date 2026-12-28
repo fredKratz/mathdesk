@@ -442,3 +442,33 @@ def test_hook_context_resolves_run_id_without_env_vars(tmp_path: Path, monkeypat
     assert len(tool_events) == 1
     assert tool_events[0]["attribution"] == "path"
     assert not (cfg.traces_dir / "unassigned.jsonl").exists()
+
+
+def test_incremental_ontology_refresh_coalescing_and_gate_wiring(tmp_path: Path, monkeypatch) -> None:
+    import fcntl
+    from mathdesk.ontology.local import _lock_file, refresh_incremental_async
+
+    cfg, db = _make_desk(tmp_path, ontology_lean_path=[".mathdesk/ontology/lib"])
+
+    # 1. When scan.lock is already held, refresh coalesces cleanly without spawning a duplicate process
+    lf = _lock_file(cfg)
+    lf.parent.mkdir(parents=True, exist_ok=True)
+    with lf.open("a+") as held:
+        fcntl.flock(held.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        skipped = refresh_incremental_async(cfg, db)
+        assert skipped["triggered"] is False
+        assert skipped["reason"] == "scan_already_in_progress"
+        fcntl.flock(held.fileno(), fcntl.LOCK_UN)
+
+    # 2. When lock is free, refresh launches incremental `ontology scan` (no `--full`) in background
+    spawned: list[list[str]] = []
+
+    def _fake_popen(cmd, **kwargs):
+        spawned.append(list(cmd))
+        return object()
+
+    monkeypatch.setattr("mathdesk.ontology.local.subprocess.Popen", _fake_popen)
+    started = refresh_incremental_async(cfg, db)
+    assert started == {"triggered": True, "mode": "background_incremental"}
+    assert len(spawned) == 1
+    assert "ontology" in spawned[0] and "scan" in spawned[0] and "--full" not in spawned[0]

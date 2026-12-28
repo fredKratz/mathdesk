@@ -361,7 +361,9 @@ def gated_author_submit(
             "(or `log_failure`). It still works after submitting."
         )
     if gate["verdict"] == "accepted" and cfg.ontology_lean_path:
-        reminders.append("Run `mathdesk ontology scan` so that others see what this proof assumes and which gaps it closes.")
+        from mathdesk.ontology.local import refresh_incremental_async
+
+        res["ontology_refresh"] = refresh_incremental_async(cfg, db)
     if reminders:
         res["reminders"] = reminders
     if claimed_axioms and gate["verdict"] == "accepted" and set(claimed_axioms) - {"none"} != set(gate["axioms"]):
@@ -409,7 +411,12 @@ def gated_review_verdict(
     res = db.submit_review_verdict(
         lease_id=lease_id, verdict=verdict, findings=findings, reproduced_commands=reproduced_commands, gate=gate
     )
-    return {**res, "gate": gate}
+    out = {**res, "gate": gate}
+    if passing and cfg.ontology_lean_path:
+        from mathdesk.ontology.local import refresh_incremental_async
+
+        out["ontology_refresh"] = refresh_incremental_async(cfg, db)
+    return out
 
 
 def gate_existing_submission(cfg: ProjectConfig, db: DeskDB, *, claim_id: str, by: str) -> dict[str, Any]:
