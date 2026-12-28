@@ -656,8 +656,13 @@ DASHBOARD_HTML = """<!doctype html>
             </div>
           </div>
           <div>
-            <div class="muted mono" style="margin-bottom:8px;text-transform:uppercase;font-size:10px;letter-spacing:.1em">Anti-Meandering & Drift Watchdog</div>
-            <div id="meandering-alerts" style="margin-bottom:14px"></div>
+            <details id="meandering-details" style="margin-bottom:14px;border:1px solid var(--hairline);border-radius:8px;padding:8px 12px;background:rgba(241,238,231,0.015)">
+              <summary class="between" style="cursor:pointer;list-style:none;user-select:none">
+                <span class="muted mono" style="text-transform:uppercase;font-size:10px;letter-spacing:.1em">▸ Anti-Meandering & Drift Watchdog</span>
+                <span class="pill" id="meandering-count-pill">0 alerts</span>
+              </summary>
+              <div id="meandering-alerts" style="margin-top:10px"></div>
+            </details>
             <div class="muted mono" style="margin-bottom:8px;text-transform:uppercase;font-size:10px;letter-spacing:.1em">Strategist Proposals (Decompositions & Pivots)</div>
             <div id="strategy-proposals"></div>
           </div>
@@ -2321,6 +2326,12 @@ function renderState(s) {
   `).join('') || '<div class="muted">No high-level council messages yet. Ask a question below across Claude, GPT, and Gemini.</div>';
 
   const ma = s.meandering_alerts || [];
+  const maPill = document.getElementById('meandering-count-pill');
+  if (maPill) {
+    maPill.textContent = ma.length === 1 ? '1 alert' : `${ma.length} alerts`;
+    maPill.style.color = ma.length ? 'var(--coral)' : '';
+    maPill.style.borderColor = ma.length ? 'rgba(248,113,113,0.45)' : '';
+  }
   document.getElementById('meandering-alerts').innerHTML = ma.map(a => `
     <div class="feed-item" style="border-left:3px solid var(--coral)">
       <div class="between">
