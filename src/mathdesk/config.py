@@ -43,12 +43,13 @@ class ProjectConfig(BaseModel):
     routing_enabled: bool = True
     stateless_strategist: bool = False
     routing_policy_name: str = "cascade_v1"
+    quota_enforcement_enabled: bool = False
     quota_soft_cap_pct: float = 0.80
     quota_5h_tokens: dict[str, int] = Field(
-        default_factory=lambda: {"gemini": 150_000, "claude": 300_000, "gpt": 150_000}
+        default_factory=lambda: {"gemini": 2_000_000, "claude": 2_000_000, "gpt": 1_000_000}
     )
     quota_7d_tokens: dict[str, int] = Field(
-        default_factory=lambda: {"gemini": 1_200_000, "claude": 2_400_000, "gpt": 1_200_000}
+        default_factory=lambda: {"gemini": 20_000_000, "claude": 20_000_000, "gpt": 10_000_000}
     )
     same_error_cap: int = 2
     sticky_cache_affinity: bool = True
@@ -56,6 +57,9 @@ class ProjectConfig(BaseModel):
     max_leases_per_session: int = 4
     compact_cadence_by_family: dict[str, int] = Field(
         default_factory=lambda: {"claude": 5, "gemini": 4, "gpt": 3}
+    )
+    max_context_tokens_by_family: dict[str, int] = Field(
+        default_factory=lambda: {"claude": 120_000, "gemini": 90_000, "gpt": 80_000}
     )
     lease_ttl_minutes: int = 30
     dashboard_port: int = 8787
@@ -103,6 +107,7 @@ class ProjectConfig(BaseModel):
         lean_list = ", ".join(f'"{f}"' for f in self.lean_files)
         models_list = ", ".join(f'"{m}"' for m in self.models)
         cadence_inline = ", ".join(f'{k} = {int(v)}' for k, v in self.compact_cadence_by_family.items())
+        ctx_inline = ", ".join(f'{k} = {int(v)}' for k, v in self.max_context_tokens_by_family.items())
         return (
             f'project_name = "{self.project_name}"\n'
             f'project_slug = "{self.project_slug}"\n'
@@ -128,12 +133,14 @@ class ProjectConfig(BaseModel):
             f"routing_enabled = {'true' if self.routing_enabled else 'false'}\n"
             f"stateless_strategist = {'true' if self.stateless_strategist else 'false'}\n"
             f'routing_policy_name = "{self.routing_policy_name}"\n'
+            f"quota_enforcement_enabled = {'true' if self.quota_enforcement_enabled else 'false'}\n"
             f"quota_soft_cap_pct = {self.quota_soft_cap_pct}\n"
             f"same_error_cap = {self.same_error_cap}\n"
             f"sticky_cache_affinity = {'true' if self.sticky_cache_affinity else 'false'}\n"
             f"tier1_failover_grace_minutes = {self.tier1_failover_grace_minutes}\n"
             f"max_leases_per_session = {self.max_leases_per_session}\n"
             f"compact_cadence_by_family = {{ {cadence_inline} }}\n"
+            f"max_context_tokens_by_family = {{ {ctx_inline} }}\n"
             f"lease_ttl_minutes = {self.lease_ttl_minutes}\n"
             f"dashboard_port = {self.dashboard_port}\n"
             f'harness_version = "{self.harness_version}"\n'

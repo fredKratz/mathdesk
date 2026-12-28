@@ -133,6 +133,7 @@ def test_reviewer_independence_enforced(tmp_path: Path) -> None:
 def test_quota_backoff_spillover_and_reserve_band(tmp_path: Path) -> None:
     cfg, db = _make_desk(
         tmp_path,
+        quota_enforcement_enabled=True,
         quota_5h_tokens={"gemini": 100_000, "claude": 100_000, "gpt": 100_000},
         quota_soft_cap_pct=0.80,
     )
@@ -336,6 +337,7 @@ def test_cli_bootstrap_routing_auto_quota_and_routing_stats(tmp_path: Path) -> N
 def test_tier1_failover_when_preferred_providers_capped_or_starved(tmp_path: Path) -> None:
     cfg, db = _make_desk(
         tmp_path,
+        quota_enforcement_enabled=True,
         quota_5h_tokens={"gemini": 100_000, "claude": 100_000, "gpt": 100_000},
         quota_soft_cap_pct=0.80,
         tier1_failover_grace_minutes=5,
@@ -367,12 +369,13 @@ def test_session_lease_cap_and_calibrated_gemini_quota_pacing(tmp_path: Path) ->
     from mathdesk.learning.router import learn_compaction_cadence, pick_fallback_provider
 
     cfg, db = _make_desk(tmp_path, max_leases_per_session=2)
-    # Verify tightened default 5h cap for Gemini (150k) and per-family cadence defaults
-    assert cfg.quota_5h_tokens["gemini"] == 150_000
+    # By default quota_enforcement_enabled is False (agents are never halted by synthetic 5h/7d caps)
+    assert cfg.quota_enforcement_enabled is False
     assert cfg.compact_cadence_by_family == {"claude": 5, "gemini": 4, "gpt": 3}
+    assert cfg.max_context_tokens_by_family == {"claude": 120_000, "gemini": 90_000, "gpt": 80_000}
 
     # 1. Single session hits compact_required after cadence=2, then submit_compaction unblocks immediately
-    for i in range(4):
+    for i in range(5):
         db.create_task("explorer", f"Explore item {i}", subkind="experiment")
 
     r1 = route_next_task(cfg, db, model_id="gemini-neon", agent_harness="gemini-cli", session_id="marathon-1")
@@ -399,17 +402,28 @@ def test_session_lease_cap_and_calibrated_gemini_quota_pacing(tmp_path: Path) ->
     assert cmp["leases_before"] == 2
     r3_unblocked = route_next_task(cfg, db, model_id="gemini-neon", agent_harness="gemini-cli", session_id="marathon-1")
     assert r3_unblocked["assigned"] is True
-    db.release_lease(r3_unblocked["lease"]["id"], "Done after compaction cleanly")
 
-    # 2. Gemini at 125k (> 80% of 150k default) hits soft cap and hands off to Claude
-    db.record_quota_usage("gemini", model_id="gemini-neon", tokens_in=125_000, tokens_out=0)
-    r_paced = route_next_task(cfg, db, model_id="gemini-neon", agent_harness="gemini-cli", session_id="fresh-3")
-    assert r_paced["assigned"] is False
-    assert r_paced["status"] == "backoff"
-    assert r_paced["fallback_provider"] == "claude:sonnet"
+    # 1b. Context-token budget also triggers compact_required even after just 1 heavy lease!
+    db.record_quota_usage(
+        "gemini",
+        model_id="gemini-neon",
+        tokens_in=95_000,
+        tokens_out=5_000,
+        run_id=r3_unblocked["lease"]["run_id"],
+    )
+    db.release_lease(r3_unblocked["lease"]["id"], "Heavy context lease done cleanly")
+    r4_ctx = route_next_task(cfg, db, model_id="gemini-neon", agent_harness="gemini-cli", session_id="marathon-1")
+    assert r4_ctx["assigned"] is False
+    assert r4_ctx["status"] == "compact_required"
+    assert r4_ctx["context_tokens_since_compaction"] >= 90_000
+
+    # 2. Even with high 5h ledger totals, default quota_enforcement_enabled=False does NOT halt fresh sessions
+    db.record_quota_usage("gemini", model_id="gemini-neon", tokens_in=500_000, tokens_out=0)
+    r_still_runs = route_next_task(cfg, db, model_id="gemini-neon", agent_harness="gemini-cli", session_id="fresh-3")
+    assert r_still_runs["assigned"] is True
 
     # 3. Headroom-aware balancing prefers provider with higher remaining headroom
-    cfg_bal, db_bal = _make_desk(tmp_path / "bal")
+    cfg_bal, db_bal = _make_desk(tmp_path / "bal", quota_5h_tokens={"gemini": 150_000, "claude": 300_000, "gpt": 150_000})
     db_bal.record_quota_usage("gemini", model_id="gemini-neon", tokens_in=80_000, tokens_out=0)  # ~47% left
     spec, _ = pick_fallback_provider(cfg_bal, db_bal, role="explorer", subkind="experiment", tier=1)
     assert spec == "claude:sonnet"

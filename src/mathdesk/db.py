@@ -2271,6 +2271,38 @@ class DeskDB:
         finally:
             conn.close()
 
+    def get_context_tokens_since_last_compaction(self, session_id: str, *, window_hours: int = 6) -> int:
+        """Sum cumulative estimated/reported context tokens for `session_id` since its latest compaction."""
+        conn = self._connect()
+        try:
+            last = conn.execute(
+                "SELECT created_at FROM session_compactions WHERE session_id = ? ORDER BY created_at DESC LIMIT 1",
+                (session_id,),
+            ).fetchone()
+            if last and last["created_at"]:
+                row = conn.execute(
+                    """
+                    SELECT COALESCE(SUM(q.tokens_in + q.tokens_out), 0)
+                    FROM quota_ledger q
+                    JOIN leases l ON l.run_id = q.run_id
+                    WHERE l.session_id = ? AND l.created_at > ?
+                    """,
+                    (session_id, last["created_at"]),
+                ).fetchone()
+            else:
+                row = conn.execute(
+                    f"""
+                    SELECT COALESCE(SUM(q.tokens_in + q.tokens_out), 0)
+                    FROM quota_ledger q
+                    JOIN leases l ON l.run_id = q.run_id
+                    WHERE l.session_id = ? AND l.created_at >= datetime('now', '-{int(window_hours)} hours')
+                    """,
+                    (session_id,),
+                ).fetchone()
+            return int(row[0] or 0) if row else 0
+        finally:
+            conn.close()
+
     def record_compaction(
         self,
         session_id: str,

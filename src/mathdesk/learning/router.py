@@ -577,13 +577,22 @@ def route_next_task(
             f"Role isolation: strategist session '{session_id}' cannot lease '{preferred_role}' work."
         )
     cadence = get_compact_cadence(config, db, family)
+    max_ctx_tokens = int((getattr(config, "max_context_tokens_by_family", None) or {}).get(family, 90_000))
     session_leases = db.get_leases_since_last_compaction(session_id, window_hours=6) if (config.routing_enabled and cadence > 0) else 0
-    if config.routing_enabled and cadence > 0 and session_leases >= cadence:
+    session_ctx_tokens = db.get_context_tokens_since_last_compaction(session_id, window_hours=6) if (config.routing_enabled and max_ctx_tokens > 0) else 0
+    hit_lease_cap = cadence > 0 and session_leases >= cadence
+    hit_ctx_cap = max_ctx_tokens > 0 and session_ctx_tokens >= max_ctx_tokens
+    if config.routing_enabled and (hit_lease_cap or hit_ctx_cap):
+        trigger_detail = (
+            f"context budget ({session_ctx_tokens:,}/{max_ctx_tokens:,} tokens)"
+            if hit_ctx_cap
+            else f"compaction cadence ({session_leases}/{cadence} leases)"
+        )
         return {
             "assigned": False,
             "status": "compact_required",
             "reason": (
-                f"Session '{session_id}' ({family}) reached its compaction cadence ({session_leases}/{cadence} leases since last compaction). "
+                f"Session '{session_id}' ({family}) reached its {trigger_detail} since last compaction. "
                 "Distill your working state into <=2 KB (goal, verified facts, open blockers, dead ends, next step), "
                 "call `submit_compaction` (or `mathdesk compact`), and run `/compact` or hand off to a fresh subagent to immediately unblock."
             ),
@@ -591,6 +600,8 @@ def route_next_task(
             "model_family": family,
             "leases_since_compaction": session_leases,
             "compact_cadence": cadence,
+            "context_tokens_since_compaction": session_ctx_tokens,
+            "max_context_tokens": max_ctx_tokens,
             "quota_headroom": headroom,
         }
 
@@ -669,8 +680,13 @@ def route_next_task(
                     }
                     continue
 
-        # Leaky-bucket 80% soft-cap pacing (reserve top 20% for Tier 3 escalations & Gate 2 reviewers)
-        if config.routing_enabled and (headroom["hard_capped"] or (headroom["soft_capped"] and not reserve_allowed)):
+        # Optional leaky-bucket 80% soft-cap pacing (disabled by default so agents are never artificially halted;
+        # context growth is managed via `compact_required` instead).
+        if (
+            config.routing_enabled
+            and getattr(config, "quota_enforcement_enabled", False)
+            and (headroom["hard_capped"] or (headroom["soft_capped"] and not reserve_allowed))
+        ):
             fallback, _ = pick_fallback_provider(
                 config, db, role=role, subkind=subkind, tier=tier, exclude_families={family}
             )
@@ -759,6 +775,8 @@ def route_next_task(
                 "headroom_pct": headroom["headroom_pct"],
                 "failover_reason": failover_reason,
                 "leases_until_compaction": max(0, cadence - (session_leases + 1)) if cadence > 0 else None,
+                "context_tokens_since_compaction": session_ctx_tokens,
+                "max_context_tokens": max_ctx_tokens,
                 **({"cadence_tuned": cadence_tuned} if cadence_tuned else {}),
             },
             **res,
