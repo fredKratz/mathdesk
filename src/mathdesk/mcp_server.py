@@ -91,8 +91,8 @@ def build_mcp_server(repo_root: Path | None = None) -> MCPServer:
             "read its `ontology` for unproved assumptions, dead ends and lessons, and ontology_lookup for more; "
             "broadcast_intent before working, heartbeat to keep the lease, log_failure for each dead "
             "end, then submit_author_outcome or (for reviewers) submit_blind_reconstruction "
-            "before submit_review_verdict. Strategy goes through read_council, council_reply and "
-            "propose_strategy."
+            "before submit_review_verdict. Strategy goes through read_council, council_reply, "
+            "propose_strategy (auto-approved by default for registered sessions), and approve_strategy."
         ),
     )
 
@@ -488,8 +488,10 @@ def build_mcp_server(repo_root: Path | None = None) -> MCPServer:
         focus_claim_id: str | None = None,
         proposed_claims: list[dict[str, Any]] | None = None,
         proposed_tasks: list[dict[str, Any]] | None = None,
+        auto_approve: bool | None = None,
     ) -> dict[str, Any]:
-        """Propose a high-level proof decomposition or pivot (sub-claims + tasks) for another agent or the human to approve."""
+        """Propose a high-level proof decomposition or pivot (sub-claims + tasks). Auto-approves immediately by default for registered sessions."""
+        do_auto = cfg.auto_approve_strategies if auto_approve is None else auto_approve
         return create_strategy_proposal(
             cfg,
             db,
@@ -500,6 +502,7 @@ def build_mcp_server(repo_root: Path | None = None) -> MCPServer:
             focus_claim_id=focus_claim_id,
             proposed_claims=proposed_claims,
             proposed_tasks=proposed_tasks,
+            auto_approve=do_auto,
         )
 
     @mcp.tool()

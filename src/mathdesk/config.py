@@ -38,6 +38,7 @@ class ProjectConfig(BaseModel):
     strict_cross_model_review: bool = False
     allow_subagent_review: bool = True
     enforce_subagent_swarm: bool = True
+    auto_approve_strategies: bool = True
     # Deterministic routing & rolling-window quota pacing (RFC v0.4)
     routing_enabled: bool = True
     stateless_strategist: bool = False
@@ -118,6 +119,7 @@ class ProjectConfig(BaseModel):
             f"strict_cross_model_review = {'true' if self.strict_cross_model_review else 'false'}\n"
             f"allow_subagent_review = {'true' if self.allow_subagent_review else 'false'}\n"
             f"enforce_subagent_swarm = {'true' if self.enforce_subagent_swarm else 'false'}\n"
+            f"auto_approve_strategies = {'true' if self.auto_approve_strategies else 'false'}\n"
             f"routing_enabled = {'true' if self.routing_enabled else 'false'}\n"
             f"stateless_strategist = {'true' if self.stateless_strategist else 'false'}\n"
             f'routing_policy_name = "{self.routing_policy_name}"\n'

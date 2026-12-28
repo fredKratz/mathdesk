@@ -205,11 +205,29 @@ DASHBOARD_HTML = """<!doctype html>
   .graph-frame.expanded .tl-close-float { display: inline-flex; }
   .graph-frame.expanded .graph-viewport { flex: 1; height: auto; max-height: none; }
   .graph-viewport {
-    width: 100%; height: 420px; overflow: hidden; cursor: grab; position: relative;
+    width: 100%; height: 500px; overflow: hidden; cursor: grab; position: relative;
     border-radius: 8px; background: #0c0c0b;
+    background-image: radial-gradient(circle at 1px 1px, rgba(241,238,231,0.06) 1px, transparent 0);
+    background-size: 20px 20px;
+    touch-action: none;
   }
   .graph-viewport:active { cursor: grabbing; }
   .graph-viewport svg { width: 100%; height: 100%; display: block; user-select: none; }
+  .dag-toolbar {
+    display: flex; align-items: center; gap: 8px; flex-wrap: wrap; margin-bottom: 10px;
+  }
+  .dag-search {
+    background: #10100f; color: var(--ink); border: 1px solid var(--hairline-strong);
+    border-radius: 7px; padding: 5px 10px; font-family: var(--font-mono); font-size: 11.5px;
+    width: 190px; outline: none;
+  }
+  .dag-search:focus { border-color: rgba(241,238,231,0.45); }
+  .dag-hint {
+    position: absolute; left: 10px; bottom: 8px; z-index: 4; pointer-events: none;
+    font-family: var(--font-mono); font-size: 10px; color: var(--ink-muted);
+    background: rgba(15,15,14,0.78); padding: 3px 8px; border-radius: 5px;
+    border: 1px solid var(--hairline);
+  }
   .graph-controls {
     position: absolute; top: 10px; right: 10px; z-index: 10;
     display: flex; gap: 4px; background: rgba(20, 20, 19, 0.88);
@@ -470,17 +488,27 @@ DASHBOARD_HTML = """<!doctype html>
           </div>
         </div>
         <div class="panel-body">
-          <div class="row" id="track-filter-bar" style="margin-bottom:10px"></div>
+          <div class="row" id="track-filter-bar" style="margin-bottom:8px"></div>
+          <div class="dag-toolbar" id="dag-toolbar">
+            <input id="dag-search" class="dag-search" type="search" placeholder="Search ID or title… (Enter)" oninput="onDagSearchInput(this.value)" onkeydown="if(event.key==='Enter') dagJumpFirstMatch()" />
+            <button class="tab active" id="dag-st-all" onclick="setDagStatusFilter('all')">All</button>
+            <button class="tab" id="dag-st-active" onclick="setDagStatusFilter('active')">Active / Open</button>
+            <button class="tab" id="dag-st-review" onclick="setDagStatusFilter('review')">Needs Review</button>
+            <button class="tab" id="dag-st-verified" onclick="setDagStatusFilter('verified')">Verified</button>
+            <button class="btn btn-sm" id="dag-focus-btn" onclick="toggleDagFocusMode()" data-tip="Show only the selected claim and its direct parent/child dependencies.">Focus ±1</button>
+          </div>
           <div class="graph-frame" id="graph-svg-wrap">
             <div class="graph-viewport" id="graph-viewport">
               <div class="graph-controls">
                 <button onclick="dagZoom(0.82)" title="Zoom out">−</button>
-                <button id="dag-zoom-label" onclick="dagReset()" title="Reset zoom">100%</button>
+                <button id="dag-zoom-label" onclick="dagSetOneToOne()" title="Reset to 100% readable scale">100%</button>
                 <button onclick="dagZoom(1.22)" title="Zoom in">+</button>
-                <button onclick="dagReset()" title="Fit to view">Fit</button>
+                <button onclick="dagFit()" title="Fit entire graph into view">Fit</button>
+                <button onclick="dagCenterSelected()" title="Center on selected claim">◎</button>
                 <button id="dag-expand-btn" onclick="toggleDagExpand()" title="Expand fullscreen">⤢</button>
               </div>
-              <svg id="graph" viewBox="0 0 780 420" preserveAspectRatio="xMidYMid meet"></svg>
+              <div class="dag-hint">Scroll to pan · Pinch / ⌘+Scroll to zoom · Drag to pan · Click card to inspect</div>
+              <svg id="graph"></svg>
             </div>
             <div class="legend">
               <span class="legend-item"><span class="legend-swatch" style="background:var(--emerald)"></span>Signed Off / Gate 2</span>
@@ -821,13 +849,21 @@ let taskFilter = 'all';
 let trackFilter = 'ALL';
 let latestState = null;
 
-// Persistent pan/zoom state across SSE refreshes
+// Persistent pan/zoom state across SSE refreshes (1:1 screen pixel coordinates)
 let dagScale = 1.0;
-let dagPanX = 0;
-let dagPanY = 0;
+let dagPanX = 16;
+let dagPanY = 16;
 let dagDragging = false;
 let dagMoved = false;
+let dagDownX = 0, dagDownY = 0;
 let dagStartX = 0, dagStartY = 0;
+let dagContentW = 780, dagContentH = 420;
+let dagNodePos = {};
+let dagInitialized = false;
+let lastDagRenderKey = '';
+let dagSearchQuery = '';
+let dagStatusFilter = 'all'; // 'all' | 'active' | 'review' | 'verified'
+let dagFocusMode = false;
 
 function applyDagTransform() {
   const g = document.getElementById('dag-camera');
@@ -836,25 +872,109 @@ function applyDagTransform() {
   if (lbl) lbl.textContent = Math.round(dagScale * 100) + '%';
 }
 
+function dagZoomAt(factor, cx, cy) {
+  const nextScale = Math.max(0.15, Math.min(3.0, dagScale * factor));
+  const ratio = nextScale / dagScale;
+  dagPanX = cx - (cx - dagPanX) * ratio;
+  dagPanY = cy - (cy - dagPanY) * ratio;
+  dagScale = nextScale;
+  applyDagTransform();
+}
+
 function dagZoom(factor) {
-  dagScale = Math.max(0.4, Math.min(3.0, dagScale * factor));
+  const vp = document.getElementById('graph-viewport');
+  const cx = vp ? vp.clientWidth / 2 : 390;
+  const cy = vp ? vp.clientHeight / 2 : 250;
+  dagZoomAt(factor, cx, cy);
+}
+
+function dagSetOneToOne() {
+  dagScale = 1.0;
+  if (selectedClaimId && dagNodePos[selectedClaimId]) {
+    dagCenterSelected(true);
+    return;
+  }
+  dagPanX = 16;
+  dagPanY = 16;
+  applyDagTransform();
+}
+
+function dagFit() {
+  const vp = document.getElementById('graph-viewport');
+  if (!vp || !dagContentW || !dagContentH) { dagSetOneToOne(); return; }
+  const vw = Math.max(200, vp.clientWidth);
+  const vh = Math.max(200, vp.clientHeight);
+  const s = Math.max(0.15, Math.min(1.0, Math.min((vw - 32) / dagContentW, (vh - 36) / dagContentH)));
+  dagScale = s;
+  dagPanX = Math.max(12, (vw - dagContentW * s) / 2);
+  dagPanY = Math.max(12, (vh - dagContentH * s) / 2);
   applyDagTransform();
 }
 
 function dagReset() {
-  dagScale = 1.0; dagPanX = 0; dagPanY = 0;
+  dagFit();
+}
+
+function dagCenterSelected(keepScale = false) {
+  const vp = document.getElementById('graph-viewport');
+  const p = selectedClaimId ? dagNodePos[selectedClaimId] : null;
+  if (!vp || !p) { dagFit(); return; }
+  if (!keepScale) dagScale = Math.max(0.9, Math.min(1.15, dagScale < 0.75 ? 1.0 : dagScale));
+  const cx = p.x + p.w / 2;
+  const cy = p.y + p.h / 2;
+  dagPanX = vp.clientWidth / 2 - cx * dagScale;
+  dagPanY = vp.clientHeight / 2 - cy * dagScale;
   applyDagTransform();
+}
+
+function onDagSearchInput(val) {
+  dagSearchQuery = (val || '').trim().toLowerCase();
+  lastDagRenderKey = '';
+  if (latestState) renderProofView(latestState);
+}
+
+function dagJumpFirstMatch() {
+  if (!dagSearchQuery || !latestState) return;
+  const match = (latestState.claims || []).find(c =>
+    c.id.toLowerCase().includes(dagSearchQuery) || (c.title || '').toLowerCase().includes(dagSearchQuery)
+  );
+  if (match) {
+    selectClaim(match.id);
+    setTimeout(() => dagCenterSelected(false), 30);
+  }
+}
+
+function setDagStatusFilter(f) {
+  dagStatusFilter = f;
+  ['all', 'active', 'review', 'verified'].forEach(k => {
+    const el = document.getElementById('dag-st-' + k);
+    if (el) el.classList.toggle('active', k === f);
+  });
+  dagInitialized = false;
+  lastDagRenderKey = '';
+  if (latestState) renderProofView(latestState);
+}
+
+function toggleDagFocusMode() {
+  dagFocusMode = !dagFocusMode;
+  const btn = document.getElementById('dag-focus-btn');
+  if (btn) btn.classList.toggle('btn-primary', dagFocusMode);
+  dagInitialized = false;
+  lastDagRenderKey = '';
+  if (latestState) renderProofView(latestState);
 }
 
 function toggleDagExpand() {
   const wrap = document.getElementById('graph-svg-wrap');
   const exp = wrap.classList.toggle('expanded');
   document.getElementById('dag-expand-btn').textContent = exp ? '✕' : '⤢';
+  setTimeout(() => { if (selectedClaimId && dagNodePos[selectedClaimId]) dagCenterSelected(true); else dagFit(); }, 30);
 }
 
 function setTrackFilter(t) {
   trackFilter = t;
-  dagReset();
+  dagInitialized = false;
+  lastDagRenderKey = '';
   if (latestState) renderProofView(latestState);
 }
 
@@ -1231,9 +1351,24 @@ function computeTopoLayers(claims) {
 function renderGraph(claims, allClaims) {
   const svg = document.getElementById('graph');
   if (!claims.length) {
-    svg.innerHTML = '<text x="24" y="110" fill="#7d786d" font-family="JetBrains Mono" font-size="13">No claims in this track.</text>';
+    dagNodePos = {};
+    lastDagRenderKey = 'empty';
+    svg.innerHTML = '<text x="24" y="64" fill="#7d786d" font-family="JetBrains Mono" font-size="13">No claims match this filter.</text>';
     return;
   }
+
+  // Skip full SVG DOM rebuild on SSE ticks if graph structure & selection did not change
+  const renderKey = [
+    selectedClaimId || '',
+    dagSearchQuery,
+    dagStatusFilter,
+    dagFocusMode ? '1' : '0',
+    ...claims.map(c => `${c.id}:${c.status}:${c.track || ''}:${c.polarity || ''}:${(c.depends_on || []).length}`)
+  ].join('|');
+  if (renderKey === lastDagRenderKey && svg.querySelector('#dag-camera')) {
+    return;
+  }
+  lastDagRenderKey = renderKey;
 
   // Group by track; put Baseline on top band if present alongside multiple tracks
   const trackOrder = [];
@@ -1246,12 +1381,30 @@ function renderGraph(claims, allClaims) {
 
   const hasBaseline = byTrack['Baseline'] && trackOrder.length > 1;
   const subTracks = hasBaseline ? trackOrder.filter(t => t !== 'Baseline') : trackOrder;
-  const w = Math.max(780, subTracks.length * 255 + 40);
+
+  const cardW = 236, cardH = 68, cardGapX = 18, rowGap = 24;
+  const trackPadX = 14, trackGap = 22;
+
+  // Wrap huge tracks into clean multi-column sub-grids so 80+ claim proofs stay compact & scannable
+  const trackLayout = subTracks.map(tname => {
+    const tclaims = byTrack[tname];
+    const subCols = tclaims.length > 24 ? 3 : (tclaims.length > 9 ? 2 : 1);
+    const rows = Math.ceil(tclaims.length / subCols);
+    const width = trackPadX * 2 + subCols * cardW + (subCols - 1) * cardGapX;
+    const height = 38 + rows * cardH + Math.max(0, rows - 1) * rowGap + 14;
+    return { tname, tclaims, subCols, rows, width, height };
+  });
+
+  const totalSubW = trackLayout.reduce((acc, tl) => acc + tl.width, 0) + Math.max(0, trackLayout.length - 1) * trackGap;
+  const w = Math.max(760, totalSubW + 32);
   const pos = {};
   let html = `
     <defs>
       <marker id="arrow" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto">
         <path d="M 0 1 L 10 5 L 0 9 z" fill="rgba(241,238,231,0.42)" />
+      </marker>
+      <marker id="arrow-hi" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto">
+        <path d="M 0 1 L 10 5 L 0 9 z" fill="#f1eee7" />
       </marker>
       <marker id="arrow-refute" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto">
         <path d="M 0 1 L 10 5 L 0 9 z" fill="#f87171" />
@@ -1260,47 +1413,61 @@ function renderGraph(claims, allClaims) {
     <g id="dag-camera">
   `;
 
-  const cardH = 66, rowGap = 28;
   let curY = 18;
-
   if (hasBaseline) {
     const baseClaims = byTrack['Baseline'];
-    const bandH = cardH + 38;
-    html += `<rect x="12" y="${curY}" width="${w - 24}" height="${bandH}" rx="10" fill="rgba(241,238,231,0.025)" stroke="rgba(241,238,231,0.10)" />`;
-    html += `<text x="24" y="${curY + 18}" fill="#b5b0a4" font-family="JetBrains Mono" font-size="10" letter-spacing="1.2">BASELINE (SHARED FOUNDATIONS)</text>`;
-    const bw = Math.min(260, (w - 60) / baseClaims.length);
-    const startX = (w - (baseClaims.length * bw + (baseClaims.length - 1) * 18)) / 2;
+    const baseCols = Math.max(1, Math.min(baseClaims.length, Math.floor((w - 40) / (cardW + cardGapX))));
+    const baseRows = Math.ceil(baseClaims.length / baseCols);
+    const bandH = 34 + baseRows * cardH + Math.max(0, baseRows - 1) * 16 + 14;
+    html += `<rect x="16" y="${curY}" width="${w - 32}" height="${bandH}" rx="10" fill="rgba(241,238,231,0.025)" stroke="rgba(241,238,231,0.10)" />`;
+    html += `<text x="28" y="${curY + 20}" fill="#b5b0a4" font-family="JetBrains Mono" font-size="10" letter-spacing="1.2">BASELINE (SHARED FOUNDATIONS)</text>`;
     baseClaims.forEach((c, i) => {
-      pos[c.id] = { x: startX + i * (bw + 18), y: curY + 28, w: bw, h: cardH };
+      const r = Math.floor(i / baseCols), colIdx = i % baseCols;
+      pos[c.id] = { x: 28 + colIdx * (cardW + cardGapX), y: curY + 32 + r * (cardH + 16), w: cardW, h: cardH };
     });
     curY += bandH + 22;
   }
 
-  const colCount = Math.max(1, subTracks.length);
-  const colGap = 14;
-  const colW = (w - 24 - colGap * (colCount - 1)) / colCount;
+  let curX = 16;
   let maxColBottom = curY + 120;
-
-  subTracks.forEach((tname, ci) => {
-    const cx = 12 + ci * (colW + colGap);
-    const tclaims = byTrack[tname];
-    const colH = 38 + tclaims.length * cardH + Math.max(0, tclaims.length - 1) * rowGap + 14;
-    const isRefutedTrack = tclaims.some(c => c.polarity === 'refutes');
+  trackLayout.forEach(tl => {
+    const isRefutedTrack = tl.tclaims.some(c => c.polarity === 'refutes');
     const borderCol = isRefutedTrack ? 'rgba(248,113,113,0.28)' : 'rgba(241,238,231,0.10)';
-    html += `<rect x="${cx}" y="${curY}" width="${colW}" height="${colH}" rx="10" fill="rgba(241,238,231,0.02)" stroke="${borderCol}" />`;
-    const shortHeader = tname.length > Math.floor(colW / 7.5) ? tname.slice(0, Math.floor(colW / 7.5) - 1) + '…' : tname;
-    html += `<text x="${cx + 12}" y="${curY + 20}" fill="${isRefutedTrack ? '#f87171' : '#b5b0a4'}" font-family="JetBrains Mono" font-size="9.5" letter-spacing="0.9">${esc(shortHeader.toUpperCase())}</text>`;
+    html += `<rect x="${curX}" y="${curY}" width="${tl.width}" height="${tl.height}" rx="10" fill="rgba(241,238,231,0.02)" stroke="${borderCol}" />`;
+    const shortHeader = tl.tname.length > Math.floor(tl.width / 7.5) ? tl.tname.slice(0, Math.floor(tl.width / 7.5) - 1) + '…' : tl.tname;
+    html += `<text x="${curX + 14}" y="${curY + 21}" fill="${isRefutedTrack ? '#f87171' : '#b5b0a4'}" font-family="JetBrains Mono" font-size="10" letter-spacing="0.9">${esc(shortHeader.toUpperCase())} (${tl.tclaims.length})</text>`;
 
-    const innerW = colW - 20;
-    tclaims.forEach((c, ri) => {
-      pos[c.id] = { x: cx + 10, y: curY + 32 + ri * (cardH + rowGap), w: innerW, h: cardH };
+    tl.tclaims.forEach((c, idx) => {
+      const r = Math.floor(idx / tl.subCols);
+      const colIdx = idx % tl.subCols;
+      pos[c.id] = {
+        x: curX + trackPadX + colIdx * (cardW + cardGapX),
+        y: curY + 34 + r * (cardH + rowGap),
+        w: cardW,
+        h: cardH
+      };
     });
-    maxColBottom = Math.max(maxColBottom, curY + colH + 16);
+    maxColBottom = Math.max(maxColBottom, curY + tl.height + 24);
+    curX += tl.width + trackGap;
   });
 
-  svg.setAttribute('viewBox', `0 0 ${w} ${Math.max(260, maxColBottom)}`);
+  dagContentW = w;
+  dagContentH = Math.max(260, maxColBottom);
+  dagNodePos = pos;
 
-  // Draw dependency arrows (including cross-track bridges!)
+  // Build neighbor set for selected claim so connected edges pop out clearly in large graphs
+  const selNeighbors = new Set();
+  if (selectedClaimId) {
+    selNeighbors.add(selectedClaimId);
+    claims.forEach(c => {
+      const deps = (c.depends_on || []).map(d => d.replace(/\\[\\[|\\]\\]/g,'').split('-')[0].trim());
+      if (c.id === selectedClaimId) deps.forEach(d => selNeighbors.add(d));
+      if (deps.includes(selectedClaimId)) selNeighbors.add(c.id);
+    });
+  }
+
+  // Draw dependency arrows (dim unrelated edges when a claim is selected in a large graph)
+  const dimOthers = Boolean(selectedClaimId && claims.length > 10);
   claims.forEach(c => {
     (c.depends_on || []).forEach(dep => {
       const depId = dep.replace(/\\[\\[|\\]\\]/g,'').split('-')[0].trim();
@@ -1310,33 +1477,58 @@ function renderGraph(claims, allClaims) {
         const x2 = b.x + b.w / 2, y2 = b.y - 3;
         const my = (y1 + y2) / 2;
         const isRef = c.polarity === 'refutes';
-        html += `<path d="M ${x1} ${y1} C ${x1} ${my}, ${x2} ${my}, ${x2} ${y2}" fill="none" stroke="${isRef ? 'rgba(248,113,113,0.65)' : 'rgba(241,238,231,0.32)'}" stroke-width="1.6" ${isRef ? 'stroke-dasharray="4 3"' : ''} marker-end="url(#${isRef ? 'arrow-refute' : 'arrow'})" />`;
+        const isConn = selectedClaimId && (c.id === selectedClaimId || depId === selectedClaimId);
+        const stroke = isRef
+          ? 'rgba(248,113,113,0.75)'
+          : (isConn ? 'rgba(241,238,231,0.85)' : (dimOthers ? 'rgba(241,238,231,0.11)' : 'rgba(241,238,231,0.32)'));
+        const sw = isConn ? 2.2 : 1.4;
+        const marker = isRef ? 'arrow-refute' : (isConn ? 'arrow-hi' : 'arrow');
+        html += `<path d="M ${x1} ${y1} C ${x1} ${my}, ${x2} ${my}, ${x2} ${y2}" fill="none" stroke="${stroke}" stroke-width="${sw}" ${isRef ? 'stroke-dasharray="4 3"' : ''} marker-end="url(#${marker})" />`;
       }
     });
   });
 
-  // Draw rectangular mathematical claim cards
+  // Draw rectangular mathematical claim cards (1:1 readable typography)
   claims.forEach(c => {
     const p = pos[c.id];
     const col = c.polarity === 'refutes' ? '#f87171' : statusColor(c.status);
     const isSel = c.id === selectedClaimId;
-    const maxChars = Math.max(16, Math.floor(p.w / 6.9));
+    const isNeighbor = selNeighbors.has(c.id);
+    const cardOpacity = (dimOthers && !isNeighbor) ? '0.58' : '1';
+    const maxChars = 30;
     const line1 = c.title.length > maxChars ? c.title.slice(0, maxChars - 1) + '…' : c.title;
     const badgeTxt = c.polarity === 'refutes' ? 'REFUTED' : c.status.toUpperCase();
     html += `
-      <g style="cursor:pointer" onclick="if(!dagMoved) selectClaim('${c.id}')">
-        <rect x="${p.x}" y="${p.y}" width="${p.w}" height="${p.h}" rx="8" fill="#1b1b19" stroke="${isSel ? '#f1eee7' : 'rgba(241,238,231,0.16)'}" stroke-width="${isSel ? 2 : 1}" />
+      <g class="dag-node" data-claim-id="${esc(c.id)}" style="cursor:pointer" opacity="${cardOpacity}">
+        <rect x="${p.x}" y="${p.y}" width="${p.w}" height="${p.h}" rx="8" fill="${isSel ? '#262521' : '#1b1b19'}" stroke="${isSel ? '#f1eee7' : (isNeighbor && dimOthers ? 'rgba(241,238,231,0.38)' : 'rgba(241,238,231,0.16)')}" stroke-width="${isSel ? 2.2 : 1}" />
         <rect x="${p.x}" y="${p.y}" width="4" height="${p.h}" rx="2" fill="${col}" />
-        <text x="${p.x + 12}" y="${p.y + 19}" fill="#f1eee7" font-family="JetBrains Mono" font-size="11" font-weight="600">${esc(c.id)}</text>
+        <text x="${p.x + 12}" y="${p.y + 19}" fill="#f1eee7" font-family="JetBrains Mono" font-size="11.5" font-weight="600">${esc(c.id)}</text>
         <text x="${p.x + p.w - 10}" y="${p.y + 19}" text-anchor="end" fill="${col}" font-family="JetBrains Mono" font-size="9">${esc(badgeTxt)}</text>
-        <text x="${p.x + 12}" y="${p.y + 39}" fill="#e2dfd7" font-family="Inter" font-size="11.5">${esc(line1)}</text>
-        <text x="${p.x + 12}" y="${p.y + 55}" fill="#7d786d" font-family="JetBrains Mono" font-size="9">${esc(c.lean_file || 'open')} · ${esc((c.commit_sha||'').slice(0,7) || 'frontier')}</text>
+        <text x="${p.x + 12}" y="${p.y + 40}" fill="#e2dfd7" font-family="Inter" font-size="12">${esc(line1)}</text>
+        <text x="${p.x + 12}" y="${p.y + 57}" fill="#7d786d" font-family="JetBrains Mono" font-size="9.5">${esc((c.lean_file || 'open').slice(-24))} · ${esc((c.commit_sha||'').slice(0,7) || 'frontier')}</text>
       </g>
     `;
   });
   html += '</g>';
   svg.innerHTML = html;
-  applyDagTransform();
+
+  if (!dagInitialized) {
+    dagInitialized = true;
+    if (claims.length <= 12) {
+      dagFit();
+    } else {
+      dagScale = 0.92;
+      if (selectedClaimId && pos[selectedClaimId]) {
+        dagCenterSelected(true);
+      } else {
+        dagPanX = 16;
+        dagPanY = 16;
+        applyDagTransform();
+      }
+    }
+  } else {
+    applyDagTransform();
+  }
 
   // Update Mermaid mirror with track subgraphs
   const mLines = ['flowchart TD'];
@@ -1396,6 +1588,31 @@ function renderProofView(s) {
       tracks.map(t => `<button class="tab ${trackFilter === t ? 'active' : ''}" onclick="setTrackFilter('${esc(t)}')">${t === 'ALL' ? 'All Tracks' : esc(t)}</button>`).join('') +
       `<button class="btn btn-sm" style="margin-left:auto" onclick="toggleDagCanvas()">${dagVisible ? 'Board Only' : 'Show DAG'}</button>`;
     filtered = trackFilter === 'ALL' ? allClaims : allClaims.filter(c => (c.track || 'Main') === trackFilter);
+  }
+
+  // Apply DAG status filter, search query, and Focus ±1 neighborhood filter
+  if (dagStatusFilter === 'active') {
+    filtered = filtered.filter(c => ['open', 'exploratory', 'in_progress', 'stale'].includes(c.status));
+  } else if (dagStatusFilter === 'review') {
+    filtered = filtered.filter(c => c.status === 'gate1_pass');
+  } else if (dagStatusFilter === 'verified') {
+    filtered = filtered.filter(c => c.status === 'gate2_pass' || c.status === 'signed_off');
+  }
+  if (dagSearchQuery) {
+    filtered = filtered.filter(c =>
+      c.id.toLowerCase().includes(dagSearchQuery) ||
+      (c.title || '').toLowerCase().includes(dagSearchQuery) ||
+      (c.lean_file || '').toLowerCase().includes(dagSearchQuery)
+    );
+  }
+  if (dagFocusMode && selectedClaimId) {
+    const keep = new Set([selectedClaimId]);
+    allClaims.forEach(c => {
+      const deps = (c.depends_on || []).map(d => d.replace(/\\[\\[|\\]\\]/g,'').split('-')[0].trim());
+      if (c.id === selectedClaimId) deps.forEach(d => keep.add(d));
+      if (deps.includes(selectedClaimId)) keep.add(c.id);
+    });
+    filtered = filtered.filter(c => keep.has(c.id));
   }
 
   document.getElementById('claim-count').textContent = `${filtered.length} / ${allClaims.length} ${isLts ? 'problems' : 'claims'}`;
@@ -2447,28 +2664,50 @@ refresh().then(() => {
 const es = new EventSource('/api/events');
 es.onmessage = (ev) => { try { renderState(JSON.parse(ev.data)); } catch {} };
 
-// Wire smooth drag-to-pan and wheel-to-zoom on Proof DAG viewport
+// Wire smooth 2-finger pan, pinch/Cmd+wheel zoom-to-cursor, 1:1 drag-to-pan, and reliable node click on Proof DAG
 (function initDagPanZoom() {
   const vp = document.getElementById('graph-viewport');
-  if (!vp) return;
+  const svg = document.getElementById('graph');
+  if (!vp || !svg) return;
   vp.addEventListener('wheel', (e) => {
     e.preventDefault();
-    dagZoom(e.deltaY < 0 ? 1.12 : 0.89);
+    const rect = vp.getBoundingClientRect();
+    const rx = e.clientX - rect.left;
+    const ry = e.clientY - rect.top;
+    if (e.ctrlKey || e.metaKey) {
+      // Trackpad pinch-to-zoom or Cmd+Scroll -> smooth zoom around cursor
+      const factor = Math.exp(-e.deltaY * 0.0045);
+      dagZoomAt(factor, rx, ry);
+    } else {
+      // Regular 2-finger trackpad scroll / mouse wheel -> smooth pan
+      dagPanX -= e.deltaX;
+      dagPanY -= e.deltaY;
+      applyDagTransform();
+    }
   }, { passive: false });
   vp.addEventListener('mousedown', (e) => {
-    if (e.target.closest('.graph-controls')) return;
+    if (e.button !== 0 || e.target.closest('.graph-controls')) return;
     dagDragging = true; dagMoved = false;
+    dagDownX = e.clientX; dagDownY = e.clientY;
     dagStartX = e.clientX; dagStartY = e.clientY;
   });
   window.addEventListener('mousemove', (e) => {
     if (!dagDragging) return;
+    if (Math.hypot(e.clientX - dagDownX, e.clientY - dagDownY) > 6) dagMoved = true;
     const dx = e.clientX - dagStartX, dy = e.clientY - dagStartY;
-    if (Math.abs(dx) > 3 || Math.abs(dy) > 3) dagMoved = true;
     dagPanX += dx; dagPanY += dy;
     dagStartX = e.clientX; dagStartY = e.clientY;
     applyDagTransform();
   });
-  window.addEventListener('mouseup', () => { dagDragging = false; setTimeout(() => { dagMoved = false; }, 30); });
+  window.addEventListener('mouseup', () => {
+    dagDragging = false;
+    setTimeout(() => { dagMoved = false; }, 20);
+  });
+  svg.addEventListener('click', (e) => {
+    if (dagMoved) return;
+    const node = e.target.closest('[data-claim-id]');
+    if (node) selectClaim(node.getAttribute('data-claim-id'));
+  });
   window.addEventListener('keydown', (e) => {
     if (e.key === 'Escape') {
       const wrap = document.getElementById('graph-svg-wrap');

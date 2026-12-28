@@ -107,6 +107,7 @@ def create_strategy_proposal(
     proposed_tasks: list[dict[str, Any]] | None = None,
     max_open_children: int = 3,
     auto_queue_red_team: bool = True,
+    auto_approve: bool = False,
 ) -> dict[str, Any]:
     """Record a high-level Strategist proposal enforcing WIP cap and auto-queuing cross-model Red-Team critique."""
     proposed_claims = proposed_claims or []
@@ -167,8 +168,21 @@ def create_strategy_proposal(
             focus_claim_id=focus_claim_id if focus_exists else None,
             title=title,
         )
+    prop = _decode_proposal(row)
+    if auto_approve and proposer_session.strip():
+        try:
+            approval = approve_strategy_proposal(config, db, pid, session_id=proposer_session.strip())
+            prop["status"] = "approved"
+            prop["approved_by"] = approval.get("approved_by", "")
+            prop["auto_approved"] = True
+            prop["spawned_claims"] = approval.get("spawned_claims", [])
+            prop["spawned_tasks"] = approval.get("spawned_tasks", [])
+            return prop
+        except PermissionError:
+            # Unregistered session: keep proposal saved in 'proposed' state for later approval.
+            pass
     render_council_note(config, db)
-    return _decode_proposal(row)
+    return prop
 
 
 def queue_red_team_critic(

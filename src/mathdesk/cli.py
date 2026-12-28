@@ -1014,16 +1014,22 @@ def cmd_council_post(
 @council_app.command("propose")
 def cmd_council_propose(
     model: str = typer.Option(..., "--model"),
-    session: str = typer.Option(..., "--session", help="Your session ID. You cannot approve your own proposal."),
+    session: str = typer.Option(..., "--session", help="Your registered session ID."),
     title: str = typer.Option(..., "--title"),
     rationale: str = typer.Option(..., "--rationale"),
     claim: Optional[str] = typer.Option(None, "--claim"),
     claims_json: str = typer.Option("[]", "--claims-json"),
     tasks_json: str = typer.Option("[]", "--tasks-json"),
+    auto_approve: Optional[bool] = typer.Option(
+        None,
+        "--auto-approve/--no-auto-approve",
+        help="Auto-approve immediately when session is registered (defaults to project config: true).",
+    ),
     repo: Optional[Path] = typer.Option(None, "--repo"),
 ) -> None:
-    """Submit a structured high-level Strategy Proposal (sub-claims + tasks) for another agent or the human to approve."""
+    """Submit a structured high-level Strategy Proposal (sub-claims + tasks). Auto-approves by default for autonomy."""
     cfg, db = _ctx(repo)
+    do_auto = cfg.auto_approve_strategies if auto_approve is None else auto_approve
     try:
         prop = create_strategy_proposal(
             cfg,
@@ -1035,6 +1041,7 @@ def cmd_council_propose(
             focus_claim_id=claim,
             proposed_claims=json.loads(claims_json),
             proposed_tasks=json.loads(tasks_json),
+            auto_approve=do_auto,
         )
     except ValueError as exc:
         console.print(f"[red]Proposal not saved:[/red] {exc}")

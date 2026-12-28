@@ -24,7 +24,7 @@ def proposed(desk):  # noqa: F811
     prop = _cli(
         cfg, "council", "propose", "--model", ME["model_id"], "--session", "planner", "--title", "Split C1",
         "--rationale", "smaller", "--claim", "C1", "--claims-json", '[{"id": "C1a", "title": "Edge case"}]',
-        "--tasks-json", '[{"role": "author", "title": "Prove C1a", "claim_id": "C1a"}]',
+        "--tasks-json", '[{"role": "author", "title": "Prove C1a", "claim_id": "C1a"}]', "--no-auto-approve",
     )  # fmt: skip
     return cfg, db, prop["id"]
 
@@ -82,3 +82,18 @@ def test_older_desks_gain_the_new_columns(proposed):
             conn.execute(f"ALTER TABLE strategy_proposals DROP COLUMN {col}")
     db = DeskDB(cfg.db_path)
     assert approve_strategy_proposal(cfg, db, pid, session_id="critic")["approved_by"] == "claude-opus-5-6 (critic)"
+
+
+def test_propose_strategy_auto_approves_autonomously_by_default(desk):  # noqa: F811
+    cfg, db = desk
+    db.register_agent_session(**ME, session_id="auto-planner")
+    prop = _cli(
+        cfg, "council", "propose", "--model", ME["model_id"], "--session", "auto-planner", "--title", "Autonomous C2",
+        "--rationale", "unblock", "--claim", "C1", "--claims-json", '[{"id": "C2a", "title": "Auto lemma"}]',
+        "--tasks-json", '[{"role": "author", "title": "Prove C2a", "claim_id": "C2a"}]',
+    )  # fmt: skip
+    assert prop["status"] == "approved"
+    assert prop["auto_approved"] is True
+    assert prop["approved_by"] == "claude-opus-5-6 (auto-planner)"
+    assert prop["spawned_claims"] == ["C2a"]
+    assert db.get_claim("C2a") is not None
