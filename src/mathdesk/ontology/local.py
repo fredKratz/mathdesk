@@ -15,7 +15,7 @@ from typing import Any
 
 from mathdesk.config import ProjectConfig
 from mathdesk.db import DeskDB, iso
-from mathdesk.graph import ClaimSource, build_graph, read_changes
+from mathdesk.graph import ClaimSource, ModuleCollisionError, build_graph, read_changes
 from mathdesk.ontology.notation import readable
 from mathdesk.vault import atomic_write
 
@@ -170,9 +170,28 @@ def _scan_unlocked(cfg: ProjectConfig, db: DeskDB, *, full: bool = False, timeou
         why = "; ".join(sorted({s["reason"] for s in skipped})) or "no claim has a Lean file"
         raise ValueError(f"nothing to read ({why}). Check ontology_lean_path and ontology_module in config.toml.")
     before = None if full else _last_read(cfg)
-    record, read = read_changes(
-        sources, before, lean_path=path, settings=cfg.ontology_settings, timeout=timeout, cwd=cfg.repo_path
-    )
+    while True:
+        try:
+            record, read = read_changes(
+                sources, before, lean_path=path, settings=cfg.ontology_settings, timeout=timeout, cwd=cfg.repo_path
+            )
+            break
+        except ModuleCollisionError as exc:
+            colliding = [c for c in sources if c.module == exc.module]
+            if not colliding:
+                raise
+            for c in colliding:
+                skipped.append(
+                    {
+                        "claim": c.claim_id,
+                        "reason": f"{exc.module} collides with {exc.existing_module} ({exc.declaration})",
+                    }
+                )
+                commits.pop(c.claim_id, None)
+                declared.pop(c.claim_id, None)
+            sources = [c for c in sources if c.module != exc.module]
+            if not sources:
+                raise ValueError(f"all compiled claims collided ({exc.module} vs {exc.existing_module})") from exc
     graph = build_graph(sources, record["data"], declared=declared)
     out = {"scanned_at": iso(), "commits": commits, "skipped": skipped, "graph": graph}
     _scan_file(cfg).parent.mkdir(parents=True, exist_ok=True)

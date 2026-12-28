@@ -472,3 +472,44 @@ def test_incremental_ontology_refresh_coalescing_and_gate_wiring(tmp_path: Path,
     assert started == {"triggered": True, "mode": "background_incremental"}
     assert len(spawned) == 1
     assert "ontology" in spawned[0] and "scan" in spawned[0] and "--full" not in spawned[0]
+
+
+def test_ontology_scan_skips_colliding_module_instead_of_failing(tmp_path: Path, monkeypatch) -> None:
+    from mathdesk.graph import ModuleCollisionError
+    from mathdesk.ontology.local import scan
+
+    lib_dir = tmp_path / "repo" / ".mathdesk" / "ontology" / "lib" / "Demo"
+    lib_dir.mkdir(parents=True, exist_ok=True)
+    (lib_dir / "L1.olean").write_bytes(b"fake1")
+    (lib_dir / "L2.olean").write_bytes(b"fake2")
+
+    cfg, db = _make_desk(
+        tmp_path,
+        ontology_lean_path=[".mathdesk/ontology/lib"],
+        ontology_module="Demo.{claim}",
+    )
+    db.upsert_claim("L1", "l1", "Base lemma", lean_file="L1.lean", lean_decls=["Demo.L1.ok"])
+    db.upsert_claim("L2", "l2", "Colliding lemma", lean_file="L2.lean", lean_decls=["Demo.L2.ok"])
+
+    calls: list[list[str]] = []
+
+    def _fake_read_changes(sources, before, **kwargs):
+        mods = [s.module for s in sources]
+        calls.append(mods)
+        if "Demo.L2" in mods:
+            raise ModuleCollisionError("Demo.L2", "Demo.L1.dup", "Demo.L1", "import Demo.L2 failed, environment already contains 'Demo.L1.dup' from Demo.L1")
+        data = {
+            "imports": {"Demo.L1": []},
+            "others": [],
+            "decls": [],
+            "conditional_theorems": [],
+            "headlines": [],
+            "hypotheses": [],
+        }
+        return {"key": "k", "modules": {"Demo.L1": {"sha256": "a", "asked": ["Demo.L1.ok"], "imports": []}}, "others": {}, "data": data}, ["Demo.L1"]
+
+    monkeypatch.setattr("mathdesk.ontology.local.read_changes", _fake_read_changes)
+    out = scan(cfg, db, full=True)
+    assert len(calls) == 2
+    assert out["read"] == ["L1"]
+    assert any(s["claim"] == "L2" and "collides with Demo.L1" in s["reason"] for s in out["skipped"])

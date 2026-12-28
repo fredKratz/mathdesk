@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import re
 import subprocess
 from collections import defaultdict
 from dataclasses import dataclass, field
@@ -12,6 +13,19 @@ from pathlib import Path
 from typing import Any, Iterable
 
 READER = Path(__file__).with_name("ClaimGraph.lean")
+_COLLISION_RE = re.compile(
+    r"import\s+([A-Za-z0-9_.']+)\s+failed,\s+environment already contains\s+'([^']+)'\s+from\s+([A-Za-z0-9_.']+)"
+)
+
+
+class ModuleCollisionError(ValueError):
+    """Raised when two compiled Lean modules define the same declaration name."""
+
+    def __init__(self, module: str, declaration: str, existing_module: str, raw: str) -> None:
+        self.module = module
+        self.declaration = declaration
+        self.existing_module = existing_module
+        super().__init__(raw)
 
 
 @dataclass
@@ -59,7 +73,11 @@ def read_lean(
         [lean, "--run", str(READER), *args], cwd=cwd, env=env, capture_output=True, text=True, timeout=timeout, check=False
     )
     if res.returncode != 0:
-        raise ValueError(f"the Lean reader failed: {(res.stderr or res.stdout).strip()[-2000:]}")
+        err = (res.stderr or res.stdout).strip()[-2000:]
+        m = _COLLISION_RE.search(err)
+        if m:
+            raise ModuleCollisionError(m.group(1), m.group(2), m.group(3), f"the Lean reader failed: {err}")
+        raise ValueError(f"the Lean reader failed: {err}")
     return json.loads(res.stdout.strip().splitlines()[-1])
 
 
