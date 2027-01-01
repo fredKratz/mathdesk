@@ -252,7 +252,7 @@ def run_repo_gate1(
     return {"verdict": "accepted" if ok else "rejected", "files": results}
 
 
-_LEAN_DIAG_START_RE = re.compile(r"^[^:\s][^:]*:\d+:\d+:\s*(error|warning):", re.MULTILINE)
+_LEAN_DIAG_START_RE = re.compile(r"^(?:error: |warning: )?[^:\r\n]+:\d+:\d+:\s*(error|warning)(?:\([^\n)]*\))?:", re.MULTILINE)
 _LINE_COL_RE = re.compile(r"[^\s:]+:\d+:\d+:")
 
 
@@ -347,8 +347,12 @@ def run_lean_check(
         }
 
     workspace = lean_project or repo_root
+    # Lake builds the imports of this file before checking it. Plain Lean
+    # workspaces without a Lake configuration still use the environment only.
+    has_project = any((workspace / name).is_file() for name in ("lakefile.toml", "lakefile.lean"))
+    command = [lake_bin, "lean"] if has_project else [lake_bin, "env", "lean"]
     res = subprocess.run(
-        [lake_bin, "env", "lean", str(proof_path.resolve())],
+        [*command, str(proof_path.resolve())],
         cwd=workspace,
         capture_output=True,
         text=True,
@@ -356,6 +360,11 @@ def run_lean_check(
     )
     combined = "\n".join(part for part in (res.stdout, res.stderr) if part).strip()
     parsed = parse_lean_errors(combined, max_blocks=max_error_blocks)
+    if res.returncode and not parsed["error_blocks"]:
+        # Some Lake failures occur outside Lean's file:line:column diagnostics.
+        diagnostic = (res.stdout.strip() or res.stderr.strip())[:1800] or f"Lake exited with status {res.returncode}"
+        parsed.update(error_count=1, error_blocks=[diagnostic], truncated_output=diagnostic,
+                      truncated_bytes=len(diagnostic.encode()), error_hash=hashlib.sha256(diagnostic.encode()).hexdigest()[:16])
     return {
         "ok": res.returncode == 0 and parsed["error_count"] == 0,
         "returncode": res.returncode,
