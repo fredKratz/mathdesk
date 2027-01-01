@@ -347,8 +347,12 @@ def run_lean_check(
         }
 
     workspace = lean_project or repo_root
+    # Lake builds the imports of this file before checking it. Plain Lean
+    # workspaces without a Lake configuration still use the environment only.
+    has_project = any((workspace / name).is_file() for name in ("lakefile.toml", "lakefile.lean"))
+    command = [lake_bin, "lean"] if has_project else [lake_bin, "env", "lean"]
     res = subprocess.run(
-        [lake_bin, "env", "lean", str(proof_path.resolve())],
+        [*command, str(proof_path.resolve())],
         cwd=workspace,
         capture_output=True,
         text=True,
